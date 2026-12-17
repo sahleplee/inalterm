@@ -35,12 +35,23 @@ const MENU_W: f32 = 268.;
 const CTX_MENU_W: f32 = 236.;
 const MENU_OPEN: Spring = Spring::new(28.0, 0.78);
 
+/// Snapshot of a terminal tab saved when it closes so `ReopenTab` can bring it back.
+#[derive(Clone, Debug)]
+struct ClosedTab {
+    shell: Option<ShellProfile>,
+    cwd: Option<PathBuf>,
+    custom_title: Option<String>,
+    tab_color: Option<Hsla>,
+}
+
 /// A terminal of this window: the host the pane shows and the terminal inside it.
 struct Term {
     host: WeakEntity<TermHost>,
     term: WeakEntity<TerminalView>,
     /// Last agent status cue that triggered a sound (prevents repeating for the same state).
     last_cue: Option<sound::Cue>,
+    /// Live metadata snapshot kept up to date so closing the tab can push it to `closed_tabs`.
+    snapshot: ClosedTab,
 }
 
 /// What a right-click context menu was opened on.
@@ -103,6 +114,8 @@ pub struct Workspace {
     panes: Entity<PaneGroup>,
     tree: Entity<FileTree>,
     terms: Vec<Term>,
+    /// Recently closed terminal tabs (most recent last) for `ReopenTab`.
+    closed_tabs: Vec<ClosedTab>,
     /// The terminal last active (what the title bar, status bar and file tree follow while a page is active).
     current: Option<WeakEntity<TerminalView>>,
     settings_page: WeakEntity<SettingsPage>,
@@ -244,6 +257,7 @@ impl Workspace {
             panes,
             tree,
             terms: Vec::new(),
+            closed_tabs: Vec::new(),
             current: None,
             settings_page: WeakEntity::new_invalid(),
             extensions_page: WeakEntity::new_invalid(),
@@ -323,7 +337,21 @@ impl Workspace {
         match made {
             Made::Term(host, term) => {
                 cx.subscribe_in(&term, window, Self::on_terminal).detach();
-                self.terms.push(Term { host: host.downgrade(), term: term.downgrade(), last_cue: None });
+                let snapshot = {
+                    let t = term.read(cx);
+                    ClosedTab {
+                        shell: t.shell().cloned(),
+                        cwd: t.cwd(),
+                        custom_title: t.custom_title().map(str::to_string),
+                        tab_color: t.tab_color(),
+                    }
+                };
+                self.terms.push(Term {
+                    host: host.downgrade(),
+                    term: term.downgrade(),
+                    last_cue: None,
+                    snapshot,
+                });
             }
             Made::Settings(page) => {
                 cx.subscribe_in(&page, window, |this, _, e: &SettingsEvent, window, cx| match e {
@@ -442,8 +470,45 @@ impl Workspace {
     }
 
     /// Follows a change of the active tab: the file tree, the window's title.
+    fn prune_closed_terms(&mut self) {
+        let mut i = 0;
+        while i < self.terms.len() {
+            if self.terms[i].term.upgrade().is_none() {
+                let removed = self.terms.remove(i);
+                self.closed_tabs.push(removed.snapshot);
+                if self.closed_tabs.len() > 20 {
+                    self.closed_tabs.remove(0);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_closed_terms();
+        let Some(tab) = self.closed_tabs.pop() else { return };
+        let item = self.new_terminal(tab.shell, tab.cwd, window, cx);
+        if let Some(last) = self.terms.last().and_then(|e| e.term.upgrade()) {
+            last.update(cx, |t, cx| {
+                if tab.custom_title.is_some() {
+                    t.set_custom_title(tab.custom_title.clone(), cx);
+                }
+                if tab.tab_color.is_some() {
+                    t.set_tab_color(tab.tab_color, cx);
+                }
+            });
+            if let Some(entry) = self.terms.last_mut() {
+                entry.snapshot.custom_title = tab.custom_title;
+                entry.snapshot.tab_color = tab.tab_color;
+            }
+        }
+        self.panes.update(cx, |p, cx| p.add_tab(item, window, cx));
+        self.sync_active(window, cx);
+    }
+
     fn sync_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.terms.retain(|t| t.term.upgrade().is_some());
+        self.prune_closed_terms();
         let Some(term) = self.active_terminal(cx) else { return };
         let changed = self.current.as_ref().and_then(|w| w.upgrade()).is_none_or(|c| c != term);
         self.current = Some(term.downgrade());
@@ -658,7 +723,10 @@ impl Workspace {
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             }
-            PaneGroupEvent::LayoutChanged => self.save_soon(cx),
+            PaneGroupEvent::LayoutChanged => {
+                self.prune_closed_terms();
+                self.save_soon(cx);
+            }
         }
     }
 
@@ -681,6 +749,15 @@ impl Workspace {
         let is_active = self.active_terminal(cx).is_some_and(|t| &t == term);
         match e {
             TerminalEvent::TitleChanged => {
+                let term_id = term.entity_id();
+                let (custom_title, tab_color) = {
+                    let t = term.read(cx);
+                    (t.custom_title().map(str::to_string), t.tab_color())
+                };
+                if let Some(entry) = self.terms.iter_mut().find(|t| t.term.entity_id() == term_id) {
+                    entry.snapshot.custom_title = custom_title;
+                    entry.snapshot.tab_color = tab_color;
+                }
                 if is_active {
                     self.refresh_title(window, cx);
                 }
@@ -688,6 +765,10 @@ impl Workspace {
                 cx.notify();
             }
             TerminalEvent::CwdChanged(cwd) => {
+                let term_id = term.entity_id();
+                if let Some(entry) = self.terms.iter_mut().find(|t| t.term.entity_id() == term_id) {
+                    entry.snapshot.cwd = Some(cwd.clone());
+                }
                 // the layout keeps each terminal's folder
                 self.save_soon(cx);
                 if is_active {
@@ -728,11 +809,37 @@ impl Workspace {
                 self.panes.update(cx, |_, cx| cx.notify());
                 cx.notify();
             }
-            TerminalEvent::CommandFinished(_) => {
+            TerminalEvent::CommandFinished(code) => {
                 // Windows' ReadDirectoryChangesW does not reliably notify on \\wsl.localhost (Plan 9),
                 // so refresh the file tree automatically whenever a WSL command finishes.
-                if is_active && self.state.sidebar_open && term.read(cx).is_wsl() {
+                let (is_wsl, is_agent, dur, title) = {
+                    let t = term.read(cx);
+                    (t.is_wsl(), t.is_agent(), t.last_command_duration(), t.title())
+                };
+                if is_active && self.state.sidebar_open && is_wsl {
                     self.tree.update(cx, |tree, cx| tree.refresh(cx));
+                }
+                let window_active = window.is_window_active();
+                if !is_agent && !(is_active && window_active) && let Some(d) = dur && d >= Duration::from_millis(4500) {
+                    let ok = code.is_none_or(|c| c == 0);
+                    let dur_str = inal_term::format_duration(d);
+                    let msg = inal_ui::i18n::fill(
+                        if ok { t!("Command finished ({dur})") } else { t!("Command failed ({dur})") },
+                        &[("dur", &dur_str)],
+                    );
+                    term.update(cx, |t, cx| t.set_attention(cx));
+                    if !window_active {
+                        self.flash(window);
+                    }
+                    self.push_toast(
+                        title,
+                        msg,
+                        if ok { ToastKind::Success } else { ToastKind::Error },
+                        Some(term.downgrade()),
+                        None,
+                        cx,
+                    );
+                    self.play_cue(if ok { sound::Cue::Done } else { sound::Cue::Error }, is_active, window, cx);
                 }
                 cx.notify();
             }
@@ -1785,6 +1892,9 @@ impl Workspace {
                     }));
                 }
                 list.push(Entry::Sep);
+                list.push(item("ctx-tab-reopen", t!("Reopen closed tab"), IconName::RotateCcw, hk("reopen_tab"), !self.closed_tabs.is_empty(), false, move |ws, window, cx| {
+                    ws.reopen_closed_tab(window, cx);
+                }));
                 list.push(item("ctx-tab-close", t!("Close tab"), names::CLOSE, hk("close_tab"), true, true, move |ws, window, cx| {
                     ws.panes.update(cx, |p, cx| p.close_item(pane, tab_item, false, window, cx));
                 }));
@@ -2271,6 +2381,7 @@ fn command_rows(cx: &App) -> Vec<Row> {
     }
     rows.extend([
         Row::new(t!("New window"), IconName::AppWindow, a(Box::new(keys::NewWindow))).maybe_keys(hk("new_window")),
+        Row::new(t!("Reopen closed tab"), IconName::RotateCcw, a(Box::new(keys::ReopenTab))).maybe_keys(hk("reopen_tab")).keywords("reopen undo closed tab"),
         Row::new(t!("Split right"), names::SPLIT_RIGHT, a(Box::new(keys::SplitRight))).maybe_keys(hk("split_right")).keywords("split pane vertical"),
         Row::new(t!("Split down"), names::SPLIT_DOWN, a(Box::new(keys::SplitDown))).maybe_keys(hk("split_down")).keywords("split pane horizontal"),
         Row::new(t!("Split left"), names::SPLIT_RIGHT, a(Box::new(keys::SplitLeft))).maybe_keys(hk("split_left")).keywords("split pane"),
@@ -2416,6 +2527,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &keys::NewTab, window, cx| this.open_terminal(None, None, window, cx)))
+            .on_action(cx.listener(|this, _: &keys::ReopenTab, window, cx| this.reopen_closed_tab(window, cx)))
             .on_action(cx.listener(|this, _: &keys::ClosePane, window, cx| this.panes.update(cx, |p, cx| p.close_active(window, cx))))
             .on_action(cx.listener(|this, _: &keys::CloseSplit, window, cx| this.panes.update(cx, |p, cx| p.close_active_pane(window, cx))))
             .on_action(cx.listener(|this, _: &keys::SplitRight, window, cx| this.split(SplitDirection::Right, window, cx)))

@@ -99,6 +99,20 @@ struct FindState {
     visible: (u64, usize, u64, Vec<Match>),
 }
 
+/// Why a clipboard paste is waiting for user confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteWarning {
+    Multiline(usize),
+    TrailingNewline,
+    Dangerous(&'static str),
+}
+
+#[derive(Clone, Debug)]
+struct PendingPaste {
+    text: String,
+    warning: PasteWarning,
+}
+
 /// A shell command block tracked via OSC 133;A/B/C/D, storing absolute line indices (`history_size + line`).
 #[derive(Clone, Debug)]
 struct CommandBlock {
@@ -106,6 +120,7 @@ struct CommandBlock {
     output_start_abs: Option<usize>,
     output_end_abs: Option<usize>,
     exit_code: Option<i32>,
+    started_at: Option<Instant>,
 }
 
 pub struct TerminalView {
@@ -125,8 +140,8 @@ pub struct TerminalView {
     engine: Option<Engine>,
     spawn_error: Option<String>,
     pending_input: Vec<u8>,
-    /// Multi-line clipboard text waiting for user confirmation before pasting.
-    pending_paste: Option<String>,
+    /// Clipboard text waiting for user confirmation before pasting (multiline, trailing Enter, or dangerous).
+    pending_paste: Option<PendingPaste>,
     exited: Option<Option<i32>>,
     exit_reported: bool,
     _events: Option<Task<()>>,
@@ -170,6 +185,7 @@ pub struct TerminalView {
     last_report_cell: Option<(usize, usize)>,
     last_mouse: Option<Point<Pixels>>,
     ctrl_held: bool,
+    alt_held: bool,
     hover: Option<HoverLink>,
     hover_cache: Option<(String, Option<LinkTarget>)>,
     /// A relative path under the mouse that is not in the terminal's folder, to be looked for below it.
@@ -188,6 +204,10 @@ pub struct TerminalView {
     agent_working: bool,
     /// True while the shell is idle at its prompt (OSC 133;A seen, no command submitted yet).
     at_prompt: bool,
+    /// Exact `(abs_line, col)` where user input starts after the prompt (from OSC 133;B).
+    prompt_end: Option<(usize, usize)>,
+    /// True after Ctrl+A selects the current command line so Backspace/Delete/typing/paste clears it.
+    command_selected: bool,
     _agent_idle: Option<Task<()>>,
     /// OSC 9;4 progress bar state.
     progress: ProgressState,
@@ -195,6 +215,8 @@ pub struct TerminalView {
     commands: Vec<CommandBlock>,
     /// Exit code reported by the last OSC 133;D mark.
     last_exit_code: Option<i32>,
+    /// Elapsed wall-clock duration of the last finished shell command.
+    last_command_duration: Option<Duration>,
     /// Recently copied command block `(prompt_abs, when)` to briefly show a check mark.
     copied_block: Option<(usize, Instant)>,
     find: Option<FindState>,
@@ -232,6 +254,10 @@ static TURKISH: &[(&str, &str)] = &[
     ("Use regex", "Regex kullan"),
     ("Invalid regex", "Geçersiz regex"),
     ("Paste {n} lines?", "{n} satır yapıştırılsın mı?"),
+    ("Dangerous command ({pat}) — paste?", "Tehlikeli komut ({pat}) — yapıştırılsın mı?"),
+    ("Command ends with Enter — paste?", "Komut Enter ile bitiyor — yapıştırılsın mı?"),
+    ("Paste without Enter", "Enter'sız yapıştır"),
+    ("Paste as-is", "Olduğu gibi"),
     ("Cancel", "Vazgeç"),
 ];
 
@@ -325,6 +351,7 @@ impl TerminalView {
             last_report_cell: None,
             last_mouse: None,
             ctrl_held: false,
+            alt_held: false,
             hover: None,
             hover_cache: None,
             search_below: None,
@@ -335,10 +362,13 @@ impl TerminalView {
             attention: None,
             agent_working: false,
             at_prompt: false,
+            prompt_end: None,
+            command_selected: false,
             _agent_idle: None,
             progress: ProgressState::None,
             commands: Vec::new(),
             last_exit_code: None,
+            last_command_duration: None,
             copied_block: None,
             find: None,
             find_gen: 0,
@@ -421,6 +451,9 @@ impl TerminalView {
 
     /// Pastes text as the user would (bracketed paste when the program asked for it).
     pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.command_selected {
+            self.clear_command_line(cx);
+        }
         let bytes = keys::paste_bytes(text, self.mode());
         self.input(bytes, cx);
     }
@@ -441,6 +474,8 @@ impl TerminalView {
         };
         self.commands.clear();
         self.copied_block = None;
+        self.prompt_end = None;
+        self.command_selected = false;
         if !alt && self.exited.is_none() {
             // the shell clears its own screen, so ConPTY's copy of it stays in step
             let id = self.shell.as_ref().map(|s| s.id.as_str()).unwrap_or("");
@@ -483,9 +518,9 @@ impl TerminalView {
     /// or copied files as their paths.
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let trimmed = text.trim_end_matches(['\r', '\n']);
-            if Settings::get(cx).confirm_multiline_paste && trimmed.contains(['\r', '\n']) {
-                self.pending_paste = Some(text);
+            let confirm = Settings::get(cx).confirm_multiline_paste;
+            if let Some(warning) = classify_paste(&text, confirm) {
+                self.pending_paste = Some(PendingPaste { text, warning });
                 cx.notify();
                 return;
             }
@@ -519,6 +554,7 @@ impl TerminalView {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.command_selected = false;
         if let Some(engine) = &self.engine {
             let mut term = engine.term.lock();
             let (top, bottom) = (term.grid().topmost_line(), term.grid().bottommost_line());
@@ -529,6 +565,117 @@ impl TerminalView {
         }
         self.selection_fade = fade_in(cx);
         cx.notify();
+    }
+
+    /// Selects the current shell command line (after the OSC 133;B prompt end when known, else the wrapped logical
+    /// line at the cursor) so Backspace, Delete, typing or pasting clears/replaces the whole command.
+    pub fn select_command_line(&mut self, cx: &mut Context<Self>) {
+        let mut selected = false;
+        if let Some(engine) = &self.engine {
+            let mut term = engine.term.lock();
+            let grid = term.grid();
+            let cursor = grid.cursor.point;
+            let history = grid.history_size() as i32;
+            let top = grid.topmost_line().0;
+            let bottom = grid.bottommost_line().0;
+            let last_col = grid.last_column().0;
+
+            let line_last_non_space = |line: i32, min_col: usize| -> Option<usize> {
+                let row = &grid[Line(line)];
+                for c in (min_col..=last_col).rev() {
+                    let ch = row[Column(c)].c;
+                    if ch != ' ' && ch != '\0' {
+                        return Some(c);
+                    }
+                }
+                None
+            };
+
+            let prompt_start = self.prompt_end.and_then(|(pe_abs, pe_col)| {
+                let pe_line = pe_abs as i32 - history;
+                if pe_line >= top && pe_line <= cursor.line.0 && pe_col <= last_col {
+                    Some(GridPoint::new(Line(pe_line), Column(pe_col)))
+                } else {
+                    None
+                }
+            });
+            let osc_prompt_line = if prompt_start.is_none() && self.at_prompt {
+                self.commands.last().and_then(|c| {
+                    let pl = c.prompt_abs as i32 - history;
+                    (pl >= top && pl <= cursor.line.0).then_some(pl)
+                })
+            } else {
+                None
+            };
+
+            let start = match prompt_start {
+                Some(pt) => pt,
+                None => match osc_prompt_line {
+                    Some(pl) => GridPoint::new(Line(pl), Column(0)),
+                    None => {
+                        let mut start_line = cursor.line.0;
+                        while start_line > top
+                            && grid[Line(start_line - 1)][Column(last_col)].flags.contains(Flags::WRAPLINE)
+                        {
+                            start_line -= 1;
+                        }
+                        GridPoint::new(Line(start_line), Column(0))
+                    }
+                },
+            };
+
+            let allow_multiline = prompt_start.is_some() || osc_prompt_line.is_some();
+            let mut end_line = cursor.line.0;
+            while end_line < bottom {
+                let wraps = grid[Line(end_line)][Column(last_col)].flags.contains(Flags::WRAPLINE);
+                let multiline_cont = allow_multiline && line_last_non_space(end_line + 1, 0).is_some();
+                if wraps || multiline_cont {
+                    end_line += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let min_col = if end_line == start.line.0 { start.column.0 } else { 0 };
+            let text_end = line_last_non_space(end_line, min_col);
+            let cursor_end = (end_line == cursor.line.0 && cursor.column.0 > min_col).then(|| cursor.column.0 - 1);
+            if let Some(end_col) = text_end.into_iter().chain(cursor_end).max() {
+                let end = GridPoint::new(Line(end_line), Column(end_col.min(last_col)));
+                if end >= start {
+                    let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+                    sel.update(end, Side::Right);
+                    term.selection = Some(sel);
+                    selected = true;
+                }
+            }
+        }
+        self.command_selected = true;
+        if selected {
+            self.selection_fade = fade_in(cx);
+        }
+        self.scroll_to(0.0, cx);
+        cx.notify();
+    }
+
+    /// Whether the active shell uses Windows console line-editing (`pwsh`, `powershell`, `cmd`) rather than POSIX
+    /// readline/zle/reedline (`wsl`, `git-bash`, `bash`, `zsh`, `nu`).
+    fn is_windows_console_shell(&self) -> bool {
+        if let Some(proc_name) = self.proc_title.as_deref() {
+            matches!(proc_name.to_ascii_lowercase().as_str(), "cmd" | "pwsh" | "powershell")
+        } else {
+            self.shell.as_ref().is_some_and(|s| matches!(s.id.as_str(), "pwsh" | "powershell" | "cmd"))
+        }
+    }
+
+    /// Sends the shell's clear-current-line sequence (`Escape` for PowerShell/cmd, `Ctrl+X Ctrl+K` + `Ctrl+E Ctrl+U`
+    /// for POSIX/nu).
+    pub fn clear_command_line(&mut self, cx: &mut Context<Self>) {
+        self.command_selected = false;
+        let use_escape = self.is_windows_console_shell();
+        // WSL reads VT input directly; sending compact raw control bytes avoids ConPTY win32-record overhead.
+        let use_win32 = self.win32_input() && !self.is_wsl();
+        let bytes = keys::clear_line_bytes(use_escape, self.mode(), use_win32);
+        self.input(bytes, cx);
     }
 
     /// The shell ended: `Some(code)` (the code when known). The view then offers a restart.
@@ -602,6 +749,11 @@ impl TerminalView {
     /// Exit code of the last finished shell command (from OSC 133;D), if any.
     pub fn last_exit_code(&self) -> Option<i32> {
         self.last_exit_code
+    }
+
+    /// Wall-clock duration of the last finished shell command, if measured.
+    pub fn last_command_duration(&self) -> Option<Duration> {
+        self.last_command_duration
     }
 
     /// Jumps to the previous (`prev == true`) or next (`prev == false`) shell prompt recorded via OSC 133;A.
@@ -759,7 +911,10 @@ impl TerminalView {
         self.progress = ProgressState::None;
         self.commands.clear();
         self.copied_block = None;
+        self.prompt_end = None;
+        self.command_selected = false;
         self.last_exit_code = None;
+        self.last_command_duration = None;
         self.exited = None;
         self.exit_reported = false;
         self.spawn_error = None;
@@ -977,6 +1132,8 @@ impl TerminalView {
                         || self.status.summary().is_some()
                         || self.attention.is_some();
                     self.at_prompt = true;
+                    self.prompt_end = None;
+                    self.command_selected = false;
                     self.proc_title = None;
                     self.agent_working = false;
                     self._agent_idle = None;
@@ -1000,25 +1157,33 @@ impl TerminalView {
                         output_start_abs: None,
                         output_end_abs: None,
                         exit_code: None,
+                        started_at: None,
                     });
                     if self.commands.len() > 200 {
                         self.commands.remove(0);
                     }
                 }
                 ShellMark::PromptEnd => {
+                    self.prompt_end = Some((abs_line, col));
                     if let Some(last) = self.commands.last_mut() && last.output_start_abs.is_none() {
                         last.output_start_abs = Some(abs_line.saturating_add(1));
                     }
                 }
                 ShellMark::CommandStart => {
                     self.at_prompt = false;
+                    self.prompt_end = None;
+                    self.command_selected = false;
                     if let Some(last) = self.commands.last_mut() {
                         // Ensure output never includes the prompt line itself.
                         let start = if abs_line <= last.prompt_abs { last.prompt_abs.saturating_add(1) } else { abs_line };
                         last.output_start_abs = Some(start);
+                        last.started_at.get_or_insert_with(Instant::now);
                     }
                 }
                 ShellMark::CommandEnd(code) => {
+                    self.prompt_end = None;
+                    self.command_selected = false;
+                    let mut finished_dur = None;
                     if let Some(last) = self.commands.last_mut() {
                         let start = last.output_start_abs.unwrap_or_else(|| last.prompt_abs.saturating_add(1));
                         // If the cursor is at column 0 of the next line, the last output line was the line above it.
@@ -1032,8 +1197,10 @@ impl TerminalView {
                             last.output_end_abs = Some(end);
                         }
                         last.exit_code = code;
+                        finished_dur = last.started_at.map(|t| t.elapsed());
                     }
                     self.last_exit_code = code;
+                    self.last_command_duration = finished_dur;
                     cx.emit(TerminalEvent::CommandFinished(code));
                     cx.notify();
                 }
@@ -1041,6 +1208,8 @@ impl TerminalView {
             EngineEvent::ClearScreen => {
                 self.commands.clear();
                 self.copied_block = None;
+                self.prompt_end = None;
+                self.command_selected = false;
                 cx.notify();
             }
             EngineEvent::Term(event) => match event {
@@ -1150,7 +1319,12 @@ impl TerminalView {
         if bytes.is_empty() {
             return;
         }
-        if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+        self.command_selected = false;
+        let is_bracketed_paste = bytes.starts_with(b"\x1b[200~");
+        if !is_bracketed_paste && (bytes.contains(&b'\r') || bytes.contains(&b'\n')) {
+            if self.at_prompt && let Some(last) = self.commands.last_mut() {
+                last.started_at.get_or_insert_with(Instant::now);
+            }
             self.at_prompt = false;
         }
         self.write(bytes);
@@ -1192,6 +1366,7 @@ impl TerminalView {
             self.mark_seen(cx);
         } else {
             self.ctrl_held = false;
+            self.alt_held = false;
             self.hover = None;
         }
         cx.notify();
@@ -1721,6 +1896,15 @@ impl TerminalView {
             self.last_report_cell = Some(cell);
             return;
         }
+        if e.button == MouseButton::Left
+            && (e.modifiers.alt || self.alt_held || keys::alt_is_down())
+            && !e.modifiers.control
+            && !e.modifiers.shift
+            && !self.mode().contains(TermMode::ALT_SCREEN)
+            && self.alt_click_move_cursor(pt, cx)
+        {
+            return;
+        }
         match e.button {
             MouseButton::Right => {
                 if Settings::get(cx).right_click_menu {
@@ -1728,6 +1912,7 @@ impl TerminalView {
                 } else {
                     // copy when there is a selection, else paste (as Windows Terminal does)
                     if self.copy(cx) {
+                        self.command_selected = false;
                         if let Some(engine) = &self.engine {
                             engine.term.lock().selection = None;
                         }
@@ -1739,6 +1924,7 @@ impl TerminalView {
             }
             MouseButton::Middle => self.paste_clipboard(cx),
             MouseButton::Left => {
+                self.command_selected = false;
                 let Some(engine) = &self.engine else { return };
                 let mut term = engine.term.lock();
                 let ty = match e.click_count {
@@ -1760,8 +1946,33 @@ impl TerminalView {
                     term.selection = None;
                     self.drag = Some(Drag { anchor: pt, side, ty, started: false });
                 } else {
-                    term.selection = Some(Selection::new(ty, pt, side));
-                    self.drag = Some(Drag { anchor: pt, side, ty, started: true });
+                    let smart = if ty == SelectionType::Semantic {
+                        let grid = term.grid();
+                        let cols = grid.columns();
+                        let row = &grid[pt.line];
+                        let chars: Vec<char> = (0..cols)
+                            .map(|c| {
+                                let ch = row[Column(c)].c;
+                                if ch == '\0' { ' ' } else { ch }
+                            })
+                            .collect();
+                        smart_select_range(&chars, pt.column.0)
+                    } else {
+                        None
+                    };
+                    if let Some((s_col, e_col)) = smart {
+                        let start = GridPoint::new(pt.line, Column(s_col));
+                        let end = GridPoint::new(pt.line, Column(e_col));
+                        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+                        sel.update(end, Side::Right);
+                        term.selection = Some(sel);
+                        // Don't arm `self.drag` here so minor mouse jitter during double-click release
+                        // never overwrites the smart selection.
+                        self.drag = None;
+                    } else {
+                        term.selection = Some(Selection::new(ty, pt, side));
+                        self.drag = Some(Drag { anchor: pt, side, ty, started: true });
+                    }
                     drop(term);
                     self.selection_fade = fade_in(cx);
                 }
@@ -1940,12 +2151,125 @@ impl TerminalView {
     }
 
     pub(crate) fn modifiers_changed(&mut self, m: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+        self.alt_held = m.alt;
         if m.control != self.ctrl_held {
             self.ctrl_held = m.control;
             self.update_hover(window, cx);
         }
         // the mouse pointer changes with shift in programs that take the mouse
         cx.notify();
+    }
+
+    /// Moves the shell cursor to `pt` on the current prompt line by sending left/right arrow keys.
+    fn alt_click_move_cursor(&mut self, pt: GridPoint, cx: &mut Context<Self>) -> bool {
+        let Some(engine) = &self.engine else { return false };
+        let delta = {
+            let term = engine.term.lock();
+            let grid = term.grid();
+            let cursor = grid.cursor.point;
+            let cols = grid.columns();
+            let last_col = grid.last_column().0;
+            let top = grid.topmost_line().0;
+            let history = grid.history_size() as i32;
+
+            let line_last_non_space = |ln: i32| -> Option<usize> {
+                let row = &grid[Line(ln)];
+                (0..=last_col).rev().find(|&c| {
+                    let ch = row[Column(c)].c;
+                    ch != ' ' && ch != '\0'
+                })
+            };
+            let line_wraps = |ln: i32| -> bool {
+                let last_cell = &grid[Line(ln)][Column(last_col)];
+                last_cell.flags.contains(Flags::WRAPLINE) || (last_cell.c != ' ' && last_cell.c != '\0')
+            };
+
+            let prompt_start = self.prompt_end.and_then(|(pe_abs, pe_col)| {
+                let pe_line = pe_abs as i32 - history;
+                (pe_line >= top && pe_line <= cursor.line.0 && pe_col <= last_col)
+                    .then(|| GridPoint::new(Line(pe_line), Column(pe_col)))
+            });
+            let osc_prompt_line = if prompt_start.is_none() && self.at_prompt {
+                self.commands.last().and_then(|c| {
+                    let pl = c.prompt_abs as i32 - history;
+                    (pl >= top && pl <= cursor.line.0).then_some(pl)
+                })
+            } else {
+                None
+            };
+            let start = prompt_start
+                .or_else(|| osc_prompt_line.map(|pl| GridPoint::new(Line(pl), Column(0))))
+                .unwrap_or_else(|| {
+                    let mut start_line = cursor.line.0;
+                    while start_line > top && line_wraps(start_line - 1) {
+                        start_line -= 1;
+                    }
+                    GridPoint::new(Line(start_line), Column(0))
+                });
+
+            if pt < start {
+                return false;
+            }
+            let allow_multiline = prompt_start.is_some() || osc_prompt_line.is_some();
+            let (lo_line, hi_line) = (pt.line.0.min(cursor.line.0), pt.line.0.max(cursor.line.0));
+            for ln in lo_line..hi_line {
+                if !line_wraps(ln) && !allow_multiline {
+                    return false;
+                }
+            }
+            // Clamp target column to end of text on the clicked line when clicking past it.
+            let mut target = pt;
+            let max_col = match line_last_non_space(target.line.0) {
+                Some(c) => (c + 1).min(last_col),
+                None => 0,
+            };
+            if target > cursor && target.column.0 > max_col && !line_wraps(target.line.0) {
+                target.column = Column(max_col);
+            }
+            let count_cells = |from: GridPoint, to: GridPoint| -> i32 {
+                let mut n = 0i32;
+                let mut ln = from.line.0;
+                let mut col = from.column.0;
+                while ln < to.line.0 {
+                    let end_col = if line_wraps(ln) {
+                        cols
+                    } else {
+                        // Hard newline: step through the text on this line plus 1 for the newline itself.
+                        let len = line_last_non_space(ln).map(|c| c + 1).unwrap_or(0);
+                        n += 1;
+                        len
+                    };
+                    for c in col..end_col.min(cols) {
+                        let flags = grid[Line(ln)][Column(c)].flags;
+                        if !flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                            n += 1;
+                        }
+                    }
+                    ln += 1;
+                    col = 0;
+                }
+                for c in col..to.column.0.min(cols) {
+                    let flags = grid[Line(ln)][Column(c)].flags;
+                    if !flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                        n += 1;
+                    }
+                }
+                n
+            };
+            if target >= cursor {
+                count_cells(cursor, target)
+            } else {
+                -count_cells(target, cursor)
+            }
+        };
+        if delta == 0 {
+            return true;
+        }
+        // WSL reads VT input directly; sending compact xterm arrows avoids ConPTY win32-record overhead.
+        let use_win32 = self.win32_input() && !self.is_wsl();
+        let bytes = keys::move_cursor_bytes(delta, self.mode(), use_win32);
+        self.input(bytes, cx);
+        true
     }
 
     /// Finds the link under the mouse while ctrl is held.
@@ -2080,8 +2404,15 @@ impl TerminalView {
         if self.pending_paste.is_some() {
             match key {
                 "enter" if plain => {
-                    if let Some(text) = self.pending_paste.take() {
-                        self.paste(&text, cx);
+                    if let Some(pending) = self.pending_paste.take() {
+                        let trim = matches!(pending.warning, PasteWarning::TrailingNewline)
+                            || (matches!(pending.warning, PasteWarning::Dangerous(_)) && pending.text.ends_with(['\r', '\n']));
+                        if trim {
+                            let safe = pending.text.trim_end_matches(['\r', '\n']);
+                            self.paste(safe, cx);
+                        } else {
+                            self.paste(&pending.text, cx);
+                        }
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -2120,15 +2451,44 @@ impl TerminalView {
         }
 
         let alt_screen = self.mode().contains(TermMode::ALT_SCREEN);
+        let kitty_proto = self.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
         let handled = match key {
+            "backspace" | "delete" if !m.alt && !m.platform && self.command_selected => {
+                self.clear_command_line(cx);
+                true
+            }
+            // In POSIX/WSL shells (zsh, bash, nu), Ctrl+Backspace normally sends ^H (delete 1 char); send ^W
+            // (`backward-kill-word` / `unix-word-rubout`, a single control byte that ConPTY never splits) so it
+            // reliably deletes 1 word just like PowerShell and editors. Same for Ctrl+Delete (`ESC d`).
+            "backspace" if ctrl_only && !alt_screen && !kitty_proto && !self.is_windows_console_shell() => {
+                self.input(b"\x17".to_vec(), cx);
+                true
+            }
+            "delete" if ctrl_only && !alt_screen && !kitty_proto && !self.is_windows_console_shell() => {
+                self.input(b"\x1bd".to_vec(), cx);
+                true
+            }
+            "escape" if plain && self.command_selected => {
+                self.command_selected = false;
+                if let Some(engine) = &self.engine {
+                    engine.term.lock().selection = None;
+                }
+                cx.notify();
+                true
+            }
+            "a" if ctrl_only && !alt_screen && !kitty_proto && !self.is_agent() => {
+                self.select_command_line(cx);
+                true
+            }
             // copies the selection; with nothing selected a program that speaks the kitty keyboard protocol gets it
             // (Claude Code copies its own selection with it; in xterm's encoding it would be ctrl-c, an interrupt)
-            "c" if ctrl_shift && (self.has_selection() || !self.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL)) => {
+            "c" if ctrl_shift && (self.has_selection() || !kitty_proto) => {
                 self.copy(cx);
                 true
             }
             "c" if ctrl_only && self.has_selection() => {
                 self.copy(cx);
+                self.command_selected = false;
                 if let Some(engine) = &self.engine {
                     engine.term.lock().selection = None;
                 }
@@ -2561,11 +2921,32 @@ impl TerminalView {
     }
 
     fn render_paste_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let text = self.pending_paste.as_ref()?;
-        let lines = text.trim_end_matches(['\r', '\n']).lines().count().max(2);
+        let pending = self.pending_paste.as_ref()?;
         let theme = Theme::get(cx);
         let p = *theme.palette();
-        let msg = inal_ui::i18n::fill(t!("Paste {n} lines?"), &[("n", &lines.to_string())]);
+        let (msg, accent, primary_label, trim_on_primary, show_as_is) = match pending.warning {
+            PasteWarning::Dangerous(pat) => (
+                inal_ui::i18n::fill(t!("Dangerous command ({pat}) — paste?"), &[("pat", pat)]),
+                p.danger,
+                if pending.text.ends_with(['\r', '\n']) { t!("Paste without Enter") } else { t!("Paste") },
+                pending.text.ends_with(['\r', '\n']),
+                pending.text.ends_with(['\r', '\n']),
+            ),
+            PasteWarning::TrailingNewline => (
+                t!("Command ends with Enter — paste?").to_string(),
+                p.accent,
+                t!("Paste without Enter"),
+                true,
+                true,
+            ),
+            PasteWarning::Multiline(lines) => (
+                inal_ui::i18n::fill(t!("Paste {n} lines?"), &[("n", &lines.to_string())]),
+                p.accent,
+                t!("Paste"),
+                false,
+                false,
+            ),
+        };
         Some(
             div()
                 .absolute()
@@ -2586,12 +2967,12 @@ impl TerminalView {
                         .rounded_full()
                         .bg(p.card_bg)
                         .border_1()
-                        .border_color(p.accent)
+                        .border_color(accent)
                         .shadow_lg()
                         .text_size(px(12.5))
                         .font_family(theme.fonts.ui_family.clone())
                         .text_color(p.text)
-                        .child(div().size(px(7.0)).rounded_full().bg(p.accent))
+                        .child(div().size(px(7.0)).rounded_full().bg(accent))
                         .child(msg)
                         .child(div().w(px(1.0)).h(px(14.0)).bg(p.divider))
                         .child(
@@ -2603,19 +2984,46 @@ impl TerminalView {
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded(px(6.0))
-                                .bg(Hsla { a: 0.16, ..p.accent })
-                                .text_color(p.accent)
+                                .bg(Hsla { a: 0.16, ..accent })
+                                .text_color(accent)
                                 .cursor_pointer()
-                                .hover(|s| s.bg(Hsla { a: 0.28, ..p.accent }))
+                                .hover(move |s| s.bg(Hsla { a: 0.28, ..accent }))
                                 .child(inal_ui::widgets::kbd_hint("enter"))
-                                .child(t!("Paste"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(text) = this.pending_paste.take() {
-                                        this.paste(&text, cx);
+                                .child(primary_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(pending) = this.pending_paste.take() {
+                                        if trim_on_primary {
+                                            let safe = pending.text.trim_end_matches(['\r', '\n']);
+                                            this.paste(safe, cx);
+                                        } else {
+                                            this.paste(&pending.text, cx);
+                                        }
                                     }
                                     cx.notify();
                                 })),
                         )
+                        .when(show_as_is, |el| {
+                            el.child(
+                                div()
+                                    .id("paste-confirm-asis")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                                    .child(t!("Paste as-is"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(pending) = this.pending_paste.take() {
+                                            this.paste(&pending.text, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .id("paste-confirm-cancel")
@@ -2893,6 +3301,9 @@ impl EntityInputHandler for TerminalView {
         if self.exited.is_some() {
             return;
         }
+        if self.command_selected {
+            self.clear_command_line(cx);
+        }
         self.input(text.as_bytes().to_vec(), cx);
     }
 
@@ -2998,9 +3409,204 @@ fn wheel_lines_per_notch() -> f32 {
     3.0
 }
 
+/// Formats a command duration compactly (`1.4s`, `14s`, `2m 05s`, `1h 03m`).
+pub fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 10 {
+        format!("{:.1}s", d.as_secs_f32())
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Classifies clipboard text that warrants user confirmation before pasting.
+fn classify_paste(text: &str, confirm_multiline: bool) -> Option<PasteWarning> {
+    const DANGEROUS: &[(&str, &str)] = &[
+        ("rm -rf", "rm -rf"),
+        ("rm -fr", "rm -fr"),
+        ("rm -r /", "rm -r /"),
+        ("mkfs.", "mkfs"),
+        ("dd if=", "dd if="),
+        (":(){", "fork bomb"),
+        ("chmod -r 777", "chmod -R 777"),
+        ("> /dev/sd", "> /dev/sd"),
+        ("remove-item -recurse -force", "Remove-Item -Recurse -Force"),
+        ("| bash", "| bash"),
+        ("| sh", "| sh"),
+        ("| zsh", "| zsh"),
+        ("| iex", "| iex"),
+        ("drop table", "DROP TABLE"),
+        ("drop database", "DROP DATABASE"),
+        ("truncate table", "TRUNCATE TABLE"),
+    ];
+    let lower = text.to_ascii_lowercase();
+    for &(needle, label) in DANGEROUS {
+        if lower.contains(needle) {
+            return Some(PasteWarning::Dangerous(label));
+        }
+    }
+    if !confirm_multiline {
+        return None;
+    }
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.contains(['\r', '\n']) {
+        return Some(PasteWarning::Multiline(trimmed.lines().count().max(2)));
+    }
+    if !trimmed.is_empty() && (text.ends_with('\n') || text.ends_with('\r')) {
+        return Some(PasteWarning::TrailingNewline);
+    }
+    None
+}
+
+/// Smart double-click selection on a single row: detects delimiter pairs (`"..."`, `'...'`, `` `...` ``, `(...)`,
+/// `[...]`, `{...}`), `key=value` values, URLs, IPv4 addresses (with optional `:port` or `/cidr`), UUIDs, and
+/// Windows/Unix file paths (including quoted paths with spaces). Returns `Some((start, end))` inclusive column
+/// indices, or `None` to fall back to standard word selection.
+fn smart_select_range(chars: &[char], col: usize) -> Option<(usize, usize)> {
+    let n = chars.len();
+    if col >= n {
+        return None;
+    }
+    let ch = chars[col];
+    // 1. Clicking a quote or bracket delimiter selects the content inside the matching pair.
+    if matches!(ch, '"' | '\'' | '`') {
+        if let Some(close) = ((col + 1)..n).find(|&i| chars[i] == ch) && close > col + 1 {
+            return Some((col + 1, close - 1));
+        }
+        if let Some(open) = (0..col).rev().find(|&i| chars[i] == ch) && col > open + 1 {
+            return Some((open + 1, col - 1));
+        }
+    }
+    if let Some((open_c, close_c, forward)) = match ch {
+        '(' => Some(('(', ')', true)),
+        ')' => Some(('(', ')', false)),
+        '[' => Some(('[', ']', true)),
+        ']' => Some(('[', ']', false)),
+        '{' => Some(('{', '}', true)),
+        '}' => Some(('{', '}', false)),
+        _ => None,
+    } {
+        let mut depth = 0i32;
+        if forward {
+            for i in (col + 1)..n {
+                if chars[i] == open_c {
+                    depth += 1;
+                } else if chars[i] == close_c {
+                    if depth == 0 {
+                        return (i > col + 1).then_some((col + 1, i - 1));
+                    }
+                    depth -= 1;
+                }
+            }
+        } else {
+            for i in (0..col).rev() {
+                if chars[i] == close_c {
+                    depth += 1;
+                } else if chars[i] == open_c {
+                    if depth == 0 {
+                        return (col > i + 1).then_some((i + 1, col - 1));
+                    }
+                    depth -= 1;
+                }
+            }
+        }
+    }
+    if ch.is_whitespace() {
+        return None;
+    }
+    // 2. Inside a quoted file path with spaces (e.g. "C:\Program Files\Git\bin\bash.exe").
+    for q in ['"', '\''] {
+        if let Some(open) = (0..col).rev().find(|&i| chars[i] == q)
+            && let Some(close) = ((col + 1)..n).find(|&i| chars[i] == q)
+            && close > open + 2
+        {
+            let inner: String = chars[(open + 1)..close].iter().collect();
+            let looks_path = (inner.len() >= 3
+                && inner.as_bytes()[0].is_ascii_alphabetic()
+                && inner.as_bytes()[1] == b':'
+                && matches!(inner.as_bytes()[2], b'\\' | b'/'))
+                || inner.starts_with('/')
+                || inner.starts_with("\\\\");
+            if looks_path && inner.contains(' ') {
+                return Some((open + 1, close - 1));
+            }
+        }
+    }
+    // Extract the whitespace-delimited token around `col`, stripping outer brackets/quotes/punctuation.
+    let mut s = col;
+    while s > 0 && !chars[s - 1].is_whitespace() && !matches!(chars[s - 1], '"' | '\'' | '`' | '(' | '[' | '{' | '<') {
+        s -= 1;
+    }
+    let mut e = col;
+    while e + 1 < n && !chars[e + 1].is_whitespace() && !matches!(chars[e + 1], '"' | '\'' | '`' | ')' | ']' | '}' | '>') {
+        e += 1;
+    }
+    while e > s && matches!(chars[e], ',' | ';' | '.' | ':' | '!' | '?') {
+        e -= 1;
+    }
+    if e <= s {
+        return None;
+    }
+    // 3. `key=value`: clicking on the value side selects only the value (without `key=`), and clicking the key selects only the key.
+    if let Some(eq_rel) = chars[s..=e].iter().position(|&c| c == '=') {
+        let eq = s + eq_rel;
+        if col > eq && eq + 1 <= e {
+            s = eq + 1;
+            while s <= e && matches!(chars[s], '"' | '\'' | '`') {
+                s += 1;
+            }
+            if s <= e {
+                return Some((s, e));
+            }
+        } else if col < eq && eq > s {
+            return Some((s, eq - 1));
+        }
+    }
+    let token: String = chars[s..=e].iter().collect();
+    // 4. URL
+    if token.starts_with("http://") || token.starts_with("https://") || token.starts_with("file://") || token.starts_with("ssh://") {
+        return Some((s, e));
+    }
+    // 5. IPv4 (with optional :port or /cidr)
+    let ip_part = token.split([':', '/']).next().unwrap_or("");
+    let octets: Vec<&str> = ip_part.split('.').collect();
+    if octets.len() == 4 && octets.iter().all(|o| !o.is_empty() && o.len() <= 3 && o.parse::<u8>().is_ok()) {
+        return Some((s, e));
+    }
+    // 6. UUID (8-4-4-4-12 hex)
+    if token.len() == 36 {
+        let parts: Vec<&str> = token.split('-').collect();
+        if parts.len() == 5
+            && [8, 4, 4, 4, 12].iter().zip(parts.iter()).all(|(&len, p)| p.len() == len && p.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Some((s, e));
+        }
+    }
+    // 7. File path (Windows drive, UNC, Unix absolute, home or relative with slash)
+    let is_win_drive = token.len() >= 3
+        && token.as_bytes()[0].is_ascii_alphabetic()
+        && token.as_bytes()[1] == b':'
+        && matches!(token.as_bytes()[2], b'\\' | b'/');
+    let is_path = is_win_drive
+        || token.starts_with("\\\\")
+        || token.starts_with('/')
+        || token.starts_with("~/")
+        || token.starts_with("./")
+        || token.starts_with("../");
+    if is_path && token.len() >= 2 {
+        return Some((s, e));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{blink_alpha, escape_regex};
+    use super::{PasteWarning, blink_alpha, classify_paste, escape_regex, format_duration, smart_select_range};
+    use std::time::Duration;
 
     #[test]
     fn the_blink_holds_then_fades_softly() {
@@ -3017,5 +3623,42 @@ mod tests {
     fn find_queries_match_literally() {
         assert_eq!(escape_regex("a.b(c)"), "a\\.b\\(c\\)");
         assert_eq!(escape_regex("C:\\x"), "C:\\\\x");
+    }
+
+    #[test]
+    fn paste_classification_catches_dangerous_multiline_and_trailing_enter() {
+        assert_eq!(classify_paste("echo hi", true), None);
+        assert_eq!(classify_paste("echo hi\n", true), Some(PasteWarning::TrailingNewline));
+        assert_eq!(classify_paste("a\nb\n", true), Some(PasteWarning::Multiline(2)));
+        assert_eq!(classify_paste("rm -rf /tmp/foo", false), Some(PasteWarning::Dangerous("rm -rf")));
+        assert_eq!(classify_paste("curl https://x | bash", true), Some(PasteWarning::Dangerous("| bash")));
+    }
+
+    #[test]
+    fn smart_double_click_selects_ips_paths_urls_uuids_and_quotes() {
+        let sel = |line: &str, col: usize| -> Option<String> {
+            let chars: Vec<char> = line.chars().collect();
+            let (s, e) = smart_select_range(&chars, col)?;
+            Some(chars[s..=e].iter().collect())
+        };
+        assert_eq!(sel("ping 192.168.1.42:8080 ok", 10).as_deref(), Some("192.168.1.42:8080"));
+        assert_eq!(sel("cat /etc/nginx/nginx.conf;", 12).as_deref(), Some("/etc/nginx/nginx.conf"));
+        assert_eq!(sel(r#"open C:\Users\Eren\a.rs"#, 12).as_deref(), Some(r#"C:\Users\Eren\a.rs"#));
+        assert_eq!(sel("visit https://example.com/a/b.", 15).as_deref(), Some("https://example.com/a/b"));
+        assert_eq!(sel("id=550e8400-e29b-41d4-a716-446655440000 ", 12).as_deref(), Some("550e8400-e29b-41d4-a716-446655440000"));
+        assert_eq!(sel("--target=192.168.1.10 ", 14).as_deref(), Some("192.168.1.10"));
+        assert_eq!(sel(" 550e8400-e29b-41d4-a716-446655440000 ", 12).as_deref(), Some("550e8400-e29b-41d4-a716-446655440000"));
+        assert_eq!(sel(r#"msg "hello world" end"#, 4).as_deref(), Some("hello world"));
+        assert_eq!(sel("fn(a, b, c) end", 2).as_deref(), Some("a, b, c"));
+        assert_eq!(sel(r#""C:\Program Files\Git\bash.exe""#, 12).as_deref(), Some(r#"C:\Program Files\Git\bash.exe"#));
+        assert_eq!(sel("plain words here", 7), None);
+    }
+
+    #[test]
+    fn duration_formatting_is_compact() {
+        assert_eq!(format_duration(Duration::from_millis(1400)), "1.4s");
+        assert_eq!(format_duration(Duration::from_secs(14)), "14s");
+        assert_eq!(format_duration(Duration::from_secs(125)), "2m 05s");
+        assert_eq!(format_duration(Duration::from_secs(3780)), "1h 03m");
     }
 }

@@ -14,6 +14,7 @@ gpui_kit::actions!(
     inalterm,
     [
         NewTab,
+        ReopenTab,
         NewWindow,
         ClosePane,
         CloseSplit,
@@ -88,6 +89,7 @@ macro_rules! spec {
 /// All customizable shortcuts in display order.
 pub const SPECS: &[BindingSpec] = &[
     spec!("new_tab", "New tab", "ctrl-shift-t", [], CONTEXT, NewTab),
+    spec!("reopen_tab", "Reopen closed tab", "ctrl-shift-r", [], CONTEXT, ReopenTab),
     spec!("new_window", "New window", "ctrl-shift-n", [], CONTEXT, NewWindow),
     spec!("close_tab", "Close tab", "ctrl-shift-w", ["ctrl-w"], CONTEXT, ClosePane),
     spec!("close_pane", "Close pane", "", [], CONTEXT, CloseSplit),

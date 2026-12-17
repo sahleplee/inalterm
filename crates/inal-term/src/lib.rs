@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 pub use osc::{ProgressState, ShellMark};
 pub use shells::{ShellProfile, detect_shells, install_wsl_integration, pick_shell};
-pub use view::TerminalView;
+pub use view::{TerminalView, format_duration};
 pub use clip::paste_dir;
 
 /// Terminal actions, for the command palette and key bindings ("Terminal" key context). The usual keys (ctrl-shift-c,
