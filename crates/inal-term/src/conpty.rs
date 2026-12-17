@@ -177,6 +177,7 @@ pub struct Spawned {
     /// Write end of the input.
     pub input: Owned,
     pub process: Owned,
+    pub pid: u32,
 }
 
 /// A command line the way the C runtime splits it: the program quoted when it has spaces, each argument quoted and
@@ -319,7 +320,88 @@ pub fn spawn(cmdline: &str, cwd: Option<&Path>, env: &[u16], cols: u16, rows: u1
         if let Some(release) = api.release {
             let _ = release(hpc);
         }
-        Ok(Spawned { console, output, input, process: Owned(pi.hProcess) })
+        Ok(Spawned { console, output, input, process: Owned(pi.hProcess), pid: pi.dwProcessId })
+    }
+}
+
+/// Returns the display name of the deepest foreground child process running under `root_pid` (excluding
+/// `conhost.exe` / `OpenConsole.exe`), or `None` when the shell is idle with no child process.
+pub fn foreground_child_name(root_pid: u32) -> Option<String> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    if root_pid == 0 {
+        return None;
+    }
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let _guard = Owned(snap);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut procs: Vec<(u32, u32, String)> = Vec::new();
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            procs.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    // Pick the direct child of `root_pid` (excluding console infrastructure). Only descend further when the
+    // direct child is itself a shell/launcher wrapper (cmd.exe, pwsh.exe, etc.), so background helper/MCP
+    // subprocesses spawned by an agent (e.g. argus.exe under agy.exe) never hijack the tab title.
+    let mut current = root_pid;
+    let mut visited = std::collections::HashSet::from([root_pid]);
+    let mut chosen: Option<String> = None;
+    for _ in 0..4 {
+        let mut next_pid: Option<(u32, String)> = None;
+        for (pid, ppid, name) in &procs {
+            if *ppid == current && visited.insert(*pid) {
+                let lower = name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "conhost.exe" | "openconsole.exe" | "wslhost.exe") {
+                    continue;
+                }
+                next_pid = Some((*pid, name.clone()));
+                // Prefer the first real foreground child we encounter.
+                break;
+            }
+        }
+        let Some((pid, name)) = next_pid else { break };
+        chosen = Some(pretty_process_name(&name));
+        let lower = name.to_ascii_lowercase();
+        let is_wrapper = matches!(
+            lower.as_str(),
+            "cmd.exe" | "pwsh.exe" | "powershell.exe" | "bash.exe" | "sh.exe"
+        );
+        if !is_wrapper {
+            break;
+        }
+        current = pid;
+    }
+    chosen
+}
+
+fn pretty_process_name(exe: &str) -> String {
+    let stem = exe
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe);
+    let stem = stem
+        .strip_suffix(".exe")
+        .or_else(|| stem.strip_suffix(".EXE"))
+        .unwrap_or(stem);
+    match stem.to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" | "antigravity-cli" => "Antigravity".into(),
+        "claude" | "claude-code" => "Claude".into(),
+        "codex" => "Codex".into(),
+        "gemini" => "Gemini".into(),
+        "nvim" => "Neovim".into(),
+        "vim" => "Vim".into(),
+        "wsl" => "WSL".into(),
+        _ => stem.to_string(),
     }
 }
 

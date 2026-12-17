@@ -60,9 +60,20 @@ pub fn quote_path(path: &Path, kind: ShellKind) -> String {
     }
 }
 
-/// A Windows path as WSL sees it (`C:\Users\x` is `/mnt/c/Users/x`); other paths only get forward slashes.
+/// A Windows path as WSL sees it:
+/// - `C:\Users\x` -> `/mnt/c/Users/x`
+/// - `\\wsl.localhost\<distro>\home\kali\x` (or `\\wsl$\...`) -> `/home/kali/x`
+/// - other paths get forward slashes.
 pub fn wsl_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
+    for prefix in ["//wsl.localhost/", "//wsl$/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return match rest.find('/') {
+                Some(idx) => rest[idx..].to_string(),
+                None => "/".to_string(),
+            };
+        }
+    }
     let b = s.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         format!("/mnt/{}{}", (b[0] as char).to_ascii_lowercase(), &s[2..])
@@ -118,6 +129,8 @@ mod tests {
     #[test]
     fn wsl() {
         assert_eq!(wsl_path(Path::new(r"C:\Users\x y")), "/mnt/c/Users/x y");
+        assert_eq!(wsl_path(Path::new(r"\\wsl.localhost\kali-linux\home\kali\ctf")), "/home/kali/ctf");
+        assert_eq!(wsl_path(Path::new(r"\\wsl$\Ubuntu\root")), "/root");
         assert_eq!(wsl_path(Path::new("/tmp/a")), "/tmp/a");
     }
 }

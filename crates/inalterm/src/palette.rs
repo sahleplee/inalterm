@@ -85,7 +85,7 @@ pub struct Row {
     /// Words that find it too (English names while the UI is Turkish, synonyms).
     pub keywords: String,
     pub icon: IconName,
-    pub keys: Option<&'static str>,
+    pub keys: Option<SharedString>,
     /// Two colours (background, accent) drawn as a swatch: themes.
     pub swatch: Option<(Hsla, Hsla)>,
     /// A small note on the right ("current").
@@ -100,8 +100,8 @@ impl Row {
         Row { title: title.into(), keywords: String::new(), icon, keys: None, swatch: None, note: None, preview: None, cmd }
     }
 
-    pub fn keys(mut self, keys: &'static str) -> Self {
-        self.keys = Some(keys);
+    pub fn maybe_keys(mut self, keys: Option<String>) -> Self {
+        self.keys = keys.map(SharedString::from);
         self
     }
 
@@ -433,7 +433,7 @@ impl Render for Palette {
                     .when_some(row.note.clone(), |d, note| {
                         d.child(div().flex_none().px(px(6.)).py(px(1.)).rounded(px(4.)).text_xs().bg(p.tile_bg).text_color(p.text_secondary).child(note))
                     })
-                    .when_some(row.keys, |d, keys| d.child(div().flex_none().text_color(p.text_tertiary).child(kbd_hint(keys))))
+                    .when_some(row.keys.clone(), |d, keys| d.child(div().flex_none().text_color(p.text_tertiary).child(kbd_hint(&keys))))
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                         if this.selected != at {
                             this.select(at, true, cx);

@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -25,12 +25,18 @@ pub enum EngineEvent {
     Term(Event),
     /// The shell reported its working folder (OSC 7 / OSC 9;9).
     Cwd(PathBuf),
-    /// OSC 9 / OSC 777 notification.
+    /// A Unix path reported by a WSL shell (e.g. `/home/kali/ctf`).
+    LinuxCwd(String),
+    /// OSC 9 / OSC 777 / OSC 99 notification.
     Notify { title: String, body: String },
+    /// OSC 9;4 progress bar report.
+    Progress(crate::osc::ProgressState),
     /// OSC 7501 program status report.
     Status(crate::status::Report),
-    /// OSC 133;A: a prompt started (ends `working` and `blocked` status records).
-    Prompt,
+    /// OSC 133;A/B/C/D shell integration mark with the exact absolute grid line and column at parse time.
+    Shell { mark: crate::osc::ShellMark, abs_line: usize, col: usize },
+    /// CSI 2 J / 3 J cleared the screen or scrollback.
+    ClearScreen,
 }
 
 /// What the view and the PTY reader share.
@@ -46,6 +52,8 @@ pub struct Shared {
     replies: Mutex<Vec<Event>>,
     /// A wakeup is on its way to the view: no second one until the view took it (one repaint per batch of output).
     pub wake_pending: AtomicBool,
+    /// Incremented every time the PTY thread advances the terminal grid, so the view never misses a repaint.
+    pub dirty_gen: AtomicU64,
 }
 
 /// Sends the terminal's events to the view; cloned into the `Term` and the PTY loop. With `Shared` (Windows), replies
@@ -157,6 +165,11 @@ impl Engine {
         self.term.lock().resize(size);
         self.io.resize(window_size(size, cell_px));
     }
+
+    /// Returns the name of the active foreground child process under the shell, if any.
+    pub fn foreground_process(&self) -> Option<String> {
+        self.io.foreground_process()
+    }
 }
 
 impl Drop for Engine {
@@ -204,6 +217,7 @@ mod win {
     pub struct Io {
         console: Console,
         input: Sender<Cow<'static, [u8]>>,
+        pid: u32,
     }
 
     impl Io {
@@ -265,7 +279,12 @@ mod win {
                 .name("inalterm-pty-read".into())
                 .spawn(move || read_loop(output, process, reader_term, listener, tx, shared, replies))?;
 
-            Ok(Io { console: spawned.console, input: in_tx })
+            let pid = spawned.pid;
+            Ok(Io { console: spawned.console, input: in_tx, pid })
+        }
+
+        pub fn foreground_process(&self) -> Option<String> {
+            conpty::foreground_child_name(self.pid)
         }
 
         pub fn write(&self, bytes: Cow<'static, [u8]>) {
@@ -354,7 +373,9 @@ mod win {
                 pending = true;
             }
             let wait = match parser.sync_timeout().sync_timeout() {
-                Some(at) => at.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128 - 1) as u32,
+                // Cap synchronized-update wait at 60 ms so a program that forgets to send CSI ? 2026 l
+                // (or pauses mid-frame) never freezes typed characters on screen.
+                Some(at) => at.saturating_duration_since(Instant::now()).as_millis().min(60) as u32,
                 None => INFINITE,
             };
             let mut n = 0u32;
@@ -368,18 +389,28 @@ mod win {
                     if let Some(f) = &mut raw_log {
                         let _ = std::io::Write::write_all(f, chunk);
                     }
-                    scanner.feed(chunk, |found| match found {
+                    let mut shell_marks: Vec<(usize, crate::osc::ShellMark)> = Vec::new();
+                    scanner.feed_with_offset(chunk, |found, end_pos| match found {
                         Found::Cwd(path) => {
                             let _ = tx.unbounded_send(EngineEvent::Cwd(path));
+                        }
+                        Found::LinuxCwd(path) => {
+                            let _ = tx.unbounded_send(EngineEvent::LinuxCwd(path));
                         }
                         Found::Notify { title, body } => {
                             let _ = tx.unbounded_send(EngineEvent::Notify { title, body });
                         }
+                        Found::Progress(p) => {
+                            let _ = tx.unbounded_send(EngineEvent::Progress(p));
+                        }
                         Found::Status(r) => {
                             let _ = tx.unbounded_send(EngineEvent::Status(r));
                         }
-                        Found::Prompt => {
-                            let _ = tx.unbounded_send(EngineEvent::Prompt);
+                        Found::Shell(m) => {
+                            shell_marks.push((end_pos, m));
+                        }
+                        Found::ClearScreen => {
+                            let _ = tx.unbounded_send(EngineEvent::ClearScreen);
                         }
                         Found::Win32Input(on) => shared.win32_input.store(on, std::sync::atomic::Ordering::Relaxed),
                         // answered before the parser's replies of this chunk: a program sends these before its DA1
@@ -394,8 +425,26 @@ mod win {
                     let asked = Instant::now();
                     let mut t = term.lock();
                     let got = Instant::now();
-                    parser.advance(&mut *t, chunk);
+                    if shell_marks.is_empty() {
+                        parser.advance(&mut *t, chunk);
+                    } else {
+                        let mut pos = 0;
+                        for (end_pos, mark) in shell_marks {
+                            if end_pos > pos {
+                                parser.advance(&mut *t, &chunk[pos..end_pos]);
+                                pos = end_pos;
+                            }
+                            let grid = t.grid();
+                            let abs_line = (grid.history_size() as i32 + grid.cursor.point.line.0).max(0) as usize;
+                            let col = grid.cursor.point.column.0;
+                            let _ = tx.unbounded_send(EngineEvent::Shell { mark, abs_line, col });
+                        }
+                        if pos < chunk.len() {
+                            parser.advance(&mut *t, &chunk[pos..]);
+                        }
+                    }
                     send_replies(&t, &shared, &input);
+                    shared.dirty_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
                     drop(t);
                     let held = parser.sync_bytes_count();
                     if stats {
@@ -415,7 +464,7 @@ mod win {
                             (st_since, st_bytes, st_reads, st_parse, st_wait) = (Instant::now(), 0, 0, Default::default(), Default::default());
                         }
                     }
-                    if shows_something(chunk.len(), held_before, held) {
+                    if shows_something(chunk.len(), held_before, held) || held == 0 {
                         listener.send_event(Event::Wakeup);
                     }
                 }
@@ -423,6 +472,7 @@ mod win {
                     let mut t = term.lock();
                     parser.stop_sync(&mut *t);
                     send_replies(&t, &shared, &input);
+                    shared.dirty_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
                     drop(t);
                     listener.send_event(Event::Wakeup);
                 }

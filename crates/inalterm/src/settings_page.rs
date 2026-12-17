@@ -23,7 +23,7 @@ use inal_ui::motion::{Clock, Motion, springs};
 use inal_ui::{Settings, TerminalColors, Theme, t};
 use inal_zed::{Draft, Role, Swatch, ThemeEntry};
 
-use crate::shells;
+use crate::{keys, shells, sound};
 
 pub enum SettingsEvent {
     OpenExtensions,
@@ -64,6 +64,8 @@ pub struct SettingsPage {
     motions: HashMap<&'static str, Motion>,
     /// The page scrolling to a section a nav item named.
     gliding: Option<Motion>,
+    /// Measured screen bounds of each settings section (reliable across all scroll containers).
+    section_bounds: Vec<Rc<Cell<Option<Bounds<Pixels>>>>>,
     fonts: Vec<SharedString>,
     tracks: HashMap<Drag, Rc<Cell<Option<Bounds<Pixels>>>>>,
     dragging: Option<Drag>,
@@ -78,6 +80,12 @@ pub struct SettingsPage {
     accent_input: Entity<InputState>,
     /// Texts to put in the fields at the next frame (setting one needs the window).
     pending: Vec<(Entity<InputState>, String)>,
+    /// The shortcut action id currently being recorded (waiting for a keypress).
+    recording: Option<&'static str>,
+    /// Conflict notice shown briefly when the user assigns a key already used by another action.
+    shortcut_conflict: Option<SharedString>,
+    /// Status message from the last WSL shell integration install attempt.
+    wsl_status: Option<(bool, SharedString)>,
     _subs: Vec<Subscription>,
 }
 
@@ -161,6 +169,7 @@ impl SettingsPage {
             opened,
             motions: HashMap::new(),
             gliding: None,
+            section_bounds: (0..6).map(|_| Rc::new(Cell::new(None))).collect(),
             fonts: mono_fonts(cx),
             tracks: HashMap::new(),
             dragging: None,
@@ -172,6 +181,9 @@ impl SettingsPage {
             hex_input,
             accent_input,
             pending: Vec::new(),
+            recording: None,
+            shortcut_conflict: None,
+            wsl_status: None,
             _subs: subs,
         }
     }
@@ -198,17 +210,24 @@ impl SettingsPage {
 
     /// Scrolls to section `ix`, gliding there when things may move.
     fn go_to(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(item) = self.scroll.bounds_for_item(ix) else { return };
+        let item = self
+            .section_bounds
+            .get(ix)
+            .and_then(|s| s.get())
+            .or_else(|| self.scroll.bounds_for_item(ix));
+        let Some(item) = item else { return };
         let container = self.scroll.bounds();
         let off = f32::from(self.scroll.offset().y);
-        let max = f32::from(self.scroll.max_offset().y);
+        let max = f32::from(self.scroll.max_offset().y).abs();
         let target = (off - f32::from(item.top() - container.top())).clamp(-max, 0.);
+        self.clock.tick(Instant::now());
         if Theme::get(cx).animate() {
             let now = self.clock.now();
             let mut m = Motion::at(springs::SMOOTH, off);
             m.set_target(target, now, true);
             self.gliding = Some(m);
         } else {
+            self.gliding = None;
             self.scroll.set_offset(point(px(0.), px(target)));
         }
         cx.notify();
@@ -219,12 +238,21 @@ impl SettingsPage {
         if count == 0 {
             return 0;
         }
-        let max = f32::from(self.scroll.max_offset().y);
+        let max = f32::from(self.scroll.max_offset().y).abs();
         if max > 1. && f32::from(self.scroll.offset().y) <= -max + 2. {
             return count - 1;
         }
         let top = self.scroll.bounds().top() + px(80.);
-        (0..count).rev().find(|&i| self.scroll.bounds_for_item(i).is_some_and(|b| b.top() <= top)).unwrap_or(0)
+        (0..count)
+            .rev()
+            .find(|&i| {
+                self.section_bounds
+                    .get(i)
+                    .and_then(|s| s.get())
+                    .or_else(|| self.scroll.bounds_for_item(i))
+                    .is_some_and(|b| b.top() <= top)
+            })
+            .unwrap_or(0)
     }
 
     // ---- sliders ---------------------------------------------------------------------------------------------------
@@ -1014,6 +1042,175 @@ impl SettingsPage {
         row.child(self.field(&self.accent_input, 96., Some(mono), &p)).into_any_element()
     }
 
+    fn on_key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.recording else { return };
+        let ks = &e.keystroke;
+        let m = ks.modifiers;
+        let plain = !m.control && !m.alt && !m.shift && !m.platform;
+        if plain && ks.key == "escape" {
+            self.recording = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if plain && matches!(ks.key.as_str(), "backspace" | "delete") {
+            Settings::update(cx, |s| {
+                s.keybindings.insert(id.into(), String::new());
+            });
+            self.recording = None;
+            self.shortcut_conflict = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let Some(key) = keys::format_keystroke(ks) else {
+            cx.stop_propagation();
+            return;
+        };
+        let default_key = keys::SPECS.iter().find(|s| s.id == id).map(|s| s.default_key).unwrap_or("");
+        let conflict = keys::find_conflict(id, &key, Settings::get(cx)).map(|c| {
+            SharedString::from(inal_ui::i18n::fill(
+                t!("Also used by \"{action}\""),
+                &[("action", inal_ui::i18n::tr(c.label))],
+            ))
+        });
+        Settings::update(cx, |s| {
+            if key.eq_ignore_ascii_case(default_key) {
+                s.keybindings.remove(id);
+            } else {
+                s.keybindings.insert(id.into(), key.clone());
+            }
+        });
+        self.recording = None;
+        self.shortcut_conflict = conflict;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn shortcuts_rows(&self, s: &Settings, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::with_capacity(keys::SPECS.len() + 2);
+        let any_custom = !s.keybindings.is_empty();
+        if self.shortcut_conflict.is_some() || any_custom {
+            rows.push(
+                div()
+                    .pb(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.danger)
+                            .when_some(self.shortcut_conflict.clone(), |d, msg| d.child(msg)),
+                    )
+                    .when(any_custom, |d| {
+                        d.child(
+                            div()
+                                .id("shortcuts-reset-all")
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .bg(p.tile_bg)
+                                .border_1()
+                                .border_color(p.divider)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .cursor_pointer()
+                                .hover(|st| st.bg(p.hover).text_color(p.text))
+                                .child(t!("Reset all"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.recording = None;
+                                    this.shortcut_conflict = None;
+                                    Settings::update(cx, |s| s.keybindings.clear());
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        for (idx, spec) in keys::SPECS.iter().enumerate() {
+            let id = spec.id;
+            let is_rec = self.recording == Some(id);
+            let current = keys::effective_key(id, s);
+            let customized = keys::is_customized(id, s);
+            let key_pill: AnyElement = if is_rec {
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(Hsla { a: 0.16, ..p.accent })
+                    .border_1()
+                    .border_color(p.accent)
+                    .text_xs()
+                    .text_color(p.accent)
+                    .child(t!("Press keys… (Esc cancels, Backspace clears)"))
+                    .into_any_element()
+            } else {
+                let label: AnyElement = match current {
+                    Some(k) => inal_ui::widgets::kbd_hint(&k).into_any_element(),
+                    None => div().text_xs().text_color(p.text_tertiary).child(t!("Unbound")).into_any_element(),
+                };
+                div()
+                    .id(("shortcut-btn", idx))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(p.tile_bg)
+                    .border_1()
+                    .border_color(if customized { Hsla { a: 0.55, ..p.accent } } else { p.divider })
+                    .cursor_pointer()
+                    .hover(|st| st.bg(p.hover).border_color(p.accent))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.recording = Some(id);
+                        this.shortcut_conflict = None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+            let reset_btn = customized.then(|| {
+                div()
+                    .id(("shortcut-reset", idx))
+                    .size(px(26.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(p.hover))
+                    .tooltip(|window, cx| inal_ui::widgets::tooltip(t!("Reset to default").into(), None, window, cx))
+                    .child(icon(IconName::RotateCcw, px(12.), p.text_tertiary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.recording == Some(id) {
+                            this.recording = None;
+                        }
+                        this.shortcut_conflict = None;
+                        Settings::update(cx, |s| {
+                            s.keybindings.remove(id);
+                        });
+                        cx.notify();
+                    }))
+            });
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .py(px(9.))
+                    .border_t_1()
+                    .border_color(p.divider)
+                    .child(div().text_sm().text_color(p.text).child(inal_ui::i18n::tr(spec.label)))
+                    .child(div().flex().items_center().gap(px(6.)).child(key_pill).when_some(reset_btn, |d, b| d.child(b)))
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     fn row(&self, label: &'static str, hint: Option<&'static str>, control: AnyElement, stack: bool, p: &Palette) -> AnyElement {
         div()
             .flex()
@@ -1044,6 +1241,7 @@ fn width_key(key: &'static str) -> &'static str {
         "animations" => "animations-w",
         "cursor" => "cursor-w",
         "scrollback" => "scrollback-w",
+        "sound" => "sound-w",
         "language" => "language-w",
         _ => "other-w",
     }
@@ -1160,14 +1358,14 @@ impl Render for SettingsPage {
         let themes = if self.editor.is_some() { self.editor_view(cx) } else { self.gallery(cx) };
         let mode = self.segmented(
             "theme",
-            &[("inherit", t!("Follow rustyfiles")), ("system", t!("System")), ("light", t!("Light")), ("dark", t!("Dark")), ("black", t!("Black"))],
+            &[("inherit", t!("Default")), ("system", t!("System")), ("light", t!("Light")), ("dark", t!("Dark")), ("black", t!("Black"))],
             &s.theme,
             |s, v| s.theme = v.into(),
             cx,
         );
         let backdrop = self.segmented(
             "backdrop",
-            &[("inherit", t!("Follow rustyfiles")), ("glass", t!("HyperGlass")), ("mica", t!("Mica")), ("acrylic", t!("Acrylic")), ("solid", t!("Solid"))],
+            &[("inherit", t!("Default")), ("glass", t!("HyperGlass")), ("mica", t!("Mica")), ("acrylic", t!("Acrylic")), ("solid", t!("Solid"))],
             &s.backdrop,
             |s, v| s.backdrop = v.into(),
             cx,
@@ -1188,7 +1386,7 @@ impl Render for SettingsPage {
                     .text_xs()
                     .text_color(if own_tint.is_some() { p.accent } else { p.text_tertiary })
                     .when(own_tint.is_some(), |d| d.cursor_pointer().hover(|s| s.underline()))
-                    .child(if own_tint.is_some() { t!("Follow rustyfiles") } else { t!("From rustyfiles") })
+                    .child(if own_tint.is_some() { t!("Reset to default") } else { t!("Default") })
                     .on_click(cx.listener(|_, _, _, cx| Settings::update(cx, |s| s.tint = -1))),
             )
             .into_any_element();
@@ -1209,7 +1407,7 @@ impl Render for SettingsPage {
         let icon_chips = self.chips(icon_chips, cx);
         let animations = self.segmented(
             "animations",
-            &[("inherit", t!("Follow rustyfiles")), ("on", t!("On")), ("system", t!("Follow Windows")), ("off", t!("Off"))],
+            &[("inherit", t!("Default")), ("on", t!("On")), ("system", t!("Follow Windows")), ("off", t!("Off"))],
             &s.animations,
             |s, v| s.animations = v.into(),
             cx,
@@ -1244,6 +1442,9 @@ impl Render for SettingsPage {
         );
         let blink = self.switch("blink", s.cursor_blink, |s| s.cursor_blink = !s.cursor_blink, cx);
         let copy_on_select = self.switch("copy-on-select", s.copy_on_select, |s| s.copy_on_select = !s.copy_on_select, cx);
+        let right_click_menu = self.switch("right-click-menu", s.right_click_menu, |s| s.right_click_menu = !s.right_click_menu, cx);
+        let confirm_close = self.switch("confirm-close", s.confirm_close_busy, |s| s.confirm_close_busy = !s.confirm_close_busy, cx);
+        let confirm_paste = self.switch("confirm-paste", s.confirm_multiline_paste, |s| s.confirm_multiline_paste = !s.confirm_multiline_paste, cx);
         let mut shell_chips = vec![chip(t!("Automatic"), s.default_shell.is_empty(), |cx| Settings::update(cx, |s| s.default_shell.clear()))];
         for sh in shells::list(cx).to_vec() {
             let id = sh.id.clone();
@@ -1260,6 +1461,113 @@ impl Render for SettingsPage {
             |s, v| s.scrollback = v.parse().unwrap_or(10_000),
             cx,
         );
+        let wsl_distros: Vec<String> = shells::list(cx)
+            .iter()
+            .filter_map(|sh| sh.id.strip_prefix("wsl:").map(|d| d.to_string()))
+            .collect();
+        let wsl_integration = (!wsl_distros.is_empty()).then(|| {
+            let mut btns = div().flex().flex_wrap().items_center().justify_end().gap(px(6.));
+            for (idx, distro) in wsl_distros.into_iter().enumerate() {
+                let label = inal_ui::i18n::fill(t!("Install for {distro}"), &[("distro", &distro)]);
+                let d_name = distro.clone();
+                btns = btns.child(
+                    div()
+                        .id(("wsl-install", idx))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .bg(p.tile_bg)
+                        .border_1()
+                        .border_color(p.divider)
+                        .text_xs()
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .hover(|st| st.bg(p.hover).border_color(p.accent))
+                        .child(label)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let target = d_name.clone();
+                            let task = cx.background_executor().spawn(async move {
+                                inal_term::install_wsl_integration(Some(&target))
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let res = task.await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.wsl_status = Some(match res {
+                                        Ok(msg) => (true, msg.into()),
+                                        Err(err) => (false, err.into()),
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        })),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(6.))
+                .child(btns)
+                .when_some(self.wsl_status.clone(), |d, (ok, msg)| {
+                    let col = if ok { Hsla { h: 145.0 / 360.0, s: 0.55, l: 0.52, a: 1.0 } } else { p.danger };
+                    d.child(div().text_xs().text_color(col).child(msg))
+                })
+                .into_any_element()
+        });
+
+        // ---- notifications & sounds ----
+        let sound_preset_seg = self.segmented(
+            "sound",
+            &[
+                ("off", t!("Off")),
+                ("chime", t!("Chime")),
+                ("ping", t!("Ping")),
+                ("bell", t!("Bell")),
+                ("system", t!("System")),
+            ],
+            &s.notification_sound,
+            |s, v| {
+                s.notification_sound = v.into();
+                sound::play(v, sound::Cue::Done);
+            },
+            cx,
+        );
+        let test_preset = s.notification_sound.clone();
+        let sound_enabled = s.notification_sound != "off";
+        let sound_control = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(sound_preset_seg)
+            .when(sound_enabled, |d| {
+                d.child(
+                    div()
+                        .id("sound-test")
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .bg(p.tile_bg)
+                        .border_1()
+                        .border_color(p.divider)
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(|st| st.bg(p.hover).text_color(p.text))
+                        .child(t!("Test"))
+                        .on_click(move |_, _, _| sound::play(&test_preset, sound::Cue::Done)),
+                )
+            })
+            .into_any_element();
+        let sound_done = self.switch("sound-done", s.sound_on_done, |s| s.sound_on_done = !s.sound_on_done, cx);
+        let sound_waiting = self.switch("sound-waiting", s.sound_on_waiting, |s| s.sound_on_waiting = !s.sound_on_waiting, cx);
+        let sound_notify = self.switch("sound-notify", s.sound_on_notify, |s| s.sound_on_notify = !s.sound_on_notify, cx);
+        let sound_bg = self.switch("sound-bg", s.sound_only_background, |s| s.sound_only_background = !s.sound_only_background, cx);
+
+        // ---- shortcuts ----
+        let shortcut_rows = self.shortcuts_rows(&s, &p, cx);
 
         // ---- file tree, language ----
         let follow = self.switch("follow", s.follow_cwd, |s| s.follow_cwd = !s.follow_cwd, cx);
@@ -1279,23 +1587,41 @@ impl Render for SettingsPage {
 
         let r = |this: &Self, label: &'static str, hint: Option<&'static str>, control: AnyElement| this.row(label, hint, control, stack, &p);
         let look_rows = vec![
-            r(self, t!("Colour mode"), Some(t!("Light or dark for rustyfiles' look; Black works over every backdrop")), mode),
-            r(self, t!("Backdrop"), Some(t!("What shows through the window. HyperGlass is rustyfiles' live glass")), backdrop),
+            r(self, t!("Colour mode"), Some(t!("Light, dark or pure black over any backdrop")), mode),
+            r(self, t!("Backdrop"), Some(t!("What shows through the window. HyperGlass is live desktop glass")), backdrop),
             r(self, t!("Tint"), Some(t!("How much colour lies over the backdrop")), tint),
             r(self, t!("Terminal opacity"), Some(t!("How much the terminal covers the backdrop")), opacity),
             r(self, t!("Accent"), Some(t!("Cursor, selection and highlights, over any theme")), accent),
             r(self, t!("Icon theme"), Some(t!("File tree icons")), icon_chips),
             r(self, t!("Animations"), None, animations),
         ];
-        let terminal_rows = vec![
+        let mut terminal_rows = vec![
             r(self, t!("Font"), None, font_chips),
             r(self, t!("Font size"), Some(t!("Ctrl+= and Ctrl+- change one terminal")), font_size),
             r(self, t!("Line height"), None, line_height),
             r(self, t!("Cursor"), None, cursor),
             r(self, t!("Blinking cursor"), None, blink),
             r(self, t!("Copy on select"), None, copy_on_select),
+            r(self, t!("Right-click menu"), Some(t!("Off copies selection or pastes directly")), right_click_menu),
+            r(self, t!("Confirm closing busy tab"), Some(t!("Ask before closing a tab with a running process")), confirm_close),
+            r(self, t!("Confirm multi-line paste"), Some(t!("Ask before pasting text with multiple lines")), confirm_paste),
             r(self, t!("Default shell"), Some(t!("What a new tab starts")), shell_chips),
             r(self, t!("Scrollback"), Some(t!("Lines each terminal keeps")), scrollback),
+        ];
+        if let Some(wsl_ctrl) = wsl_integration {
+            terminal_rows.push(r(
+                self,
+                t!("WSL shell integration"),
+                Some(t!("Adds OSC 7 folder tracking & OSC 133 prompt marks to zsh/bash")),
+                wsl_ctrl,
+            ));
+        }
+        let notification_rows = vec![
+            r(self, t!("Notification sound"), Some(t!("Played for agent events and terminal bells")), sound_control),
+            r(self, t!("When agent finishes"), Some(t!("OSC 7501 done or error status")), sound_done),
+            r(self, t!("When agent asks for input"), Some(t!("OSC 7501 waiting/blocked status")), sound_waiting),
+            r(self, t!("On bell or notification"), Some(t!("Terminal bell, OSC 9, 777 and 99")), sound_notify),
+            r(self, t!("Only in background"), Some(t!("Skip sound while looking at the tab")), sound_bg),
         ];
         let tree_rows = vec![
             r(self, t!("Open at start"), Some(t!("Otherwise the logo or Ctrl+Shift+B opens it")), tree_at_start),
@@ -1304,15 +1630,19 @@ impl Render for SettingsPage {
         ];
         let language_rows = vec![r(self, t!("Language"), None, language)];
 
-        let titles = [t!("Look"), t!("Terminal"), t!("File tree"), t!("Language")];
+        let titles = [t!("Look"), t!("Terminal"), t!("Notifications"), t!("Shortcuts"), t!("File tree"), t!("Language")];
+        let section_bounds = self.section_bounds.clone();
         let section = |ix: usize, top: Vec<AnyElement>, rows: Vec<AnyElement>| {
+            let slot = section_bounds[ix].clone();
             div()
                 .id(("section", ix))
+                .relative()
                 .w_full()
                 .flex()
                 .justify_center()
                 .px(px(if stack { 20. } else { 40. }))
                 .pt(px(if ix == 0 { 34. } else { 56. }))
+                .child(canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
                 .child(
                     div()
                         .w_full()
@@ -1327,8 +1657,10 @@ impl Render for SettingsPage {
         let sections = vec![
             section(0, vec![specimen, themes], look_rows),
             section(1, vec![], terminal_rows),
-            section(2, vec![], tree_rows),
-            section(3, vec![], language_rows),
+            section(2, vec![], notification_rows),
+            section(3, vec![], shortcut_rows),
+            section(4, vec![], tree_rows),
+            section(5, vec![], language_rows),
         ];
 
         // ---- the nav rail ----
@@ -1395,6 +1727,7 @@ impl Render for SettingsPage {
         div()
             .id("settings-page")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .size_full()
             .flex()

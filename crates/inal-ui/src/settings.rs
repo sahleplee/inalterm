@@ -3,6 +3,8 @@
 //!
 //! The look keys ("theme", "backdrop", "animations") say "inherit" to follow rustyfiles' settings.
 
+use std::collections::BTreeMap;
+
 use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +55,24 @@ pub struct Settings {
     pub accent: String,
     /// How much colour lies over a see-through backdrop, 0..=100 (rustyfiles' "surface wash"); -1 follows rustyfiles.
     pub tint: i32,
+    /// Show a context menu on right-click in the terminal (false copies selection or pastes).
+    pub right_click_menu: bool,
+    /// Ask for confirmation before closing a tab with a running process or active agent.
+    pub confirm_close_busy: bool,
+    /// Ask for confirmation before pasting multiple lines into the terminal.
+    pub confirm_multiline_paste: bool,
+    /// Notification sound preset: "off", "chime", "ping", "bell" or "system".
+    pub notification_sound: String,
+    /// Play a sound when an agent finishes a task (OSC 7501 done/error).
+    pub sound_on_done: bool,
+    /// Play a sound when an agent waits for input or approval (OSC 7501 blocked).
+    pub sound_on_waiting: bool,
+    /// Play a sound on terminal bell or notification (BEL / OSC 9 / 777 / 99).
+    pub sound_on_notify: bool,
+    /// Only play notification sounds when the window or tab is not active.
+    pub sound_only_background: bool,
+    /// Custom keybindings: action id -> GPUI keystroke (e.g. "new_tab" -> "ctrl-t"); empty string unbinds.
+    pub keybindings: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -79,6 +99,15 @@ impl Default for Settings {
             zed_icon_theme: String::new(),
             accent: String::new(),
             tint: -1,
+            right_click_menu: true,
+            confirm_close_busy: true,
+            confirm_multiline_paste: true,
+            notification_sound: "chime".into(),
+            sound_on_done: true,
+            sound_on_waiting: true,
+            sound_on_notify: true,
+            sound_only_background: false,
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -118,6 +147,10 @@ impl Settings {
         if self.font_family.trim().is_empty() {
             self.font_family = d.font_family;
         }
+        if !matches!(self.notification_sound.as_str(), "off" | "chime" | "ping" | "bell" | "system") {
+            self.notification_sound = d.notification_sound;
+        }
+        self.keybindings.retain(|k, _| !k.trim().is_empty());
         self
     }
 

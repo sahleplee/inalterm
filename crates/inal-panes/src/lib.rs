@@ -57,6 +57,10 @@ pub trait PaneItem: 'static {
     fn badge(&self, _cx: &App) -> Option<TabBadge> {
         None
     }
+    /// Optional user colour tag shown as a small dot on the tab.
+    fn color(&self, _cx: &App) -> Option<Hsla> {
+        None
+    }
 }
 
 /// Claude's own colour, for Claude Code's star.
@@ -83,6 +87,7 @@ impl TabBadge {
     /// Whether it moves by itself (and needs frames).
     fn animating(&self) -> bool {
         match self {
+            TabBadge::Working(None) => true,
             TabBadge::Done(o) | TabBadge::Error(o) => *o < 1.0,
             TabBadge::Attention(since) => since.elapsed().as_secs_f32() < PULSE,
             _ => false,
@@ -93,7 +98,12 @@ impl TabBadge {
         let slot = || div().size(px(14.)).flex_none().flex().items_center().justify_center();
         match self {
             TabBadge::Working(progress) => {
-                let turn = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f32()).unwrap_or(0.0) * 1.25;
+                // Use f64 before taking `.fract()` — UNIX epoch seconds (~1.8e9) overflow f32 precision (~1.6e7),
+                // which would otherwise freeze `turn.fract()` at 0.0 for 128 seconds at a time.
+                let turn = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_secs_f64() * 1.25).fract() as f32)
+                    .unwrap_or(0.0);
                 slot()
                     .child(
                         canvas(
@@ -103,7 +113,7 @@ impl TabBadge {
                                 let r = px(5.0);
                                 let (start, sweep) = match progress {
                                     Some(p) => (-std::f32::consts::FRAC_PI_2, (p.min(100) as f32 / 100.0).max(0.04) * std::f32::consts::TAU),
-                                    None => (turn.fract() * std::f32::consts::TAU, std::f32::consts::TAU * 0.7),
+                                    None => (turn * std::f32::consts::TAU, std::f32::consts::TAU * 0.7),
                                 };
                                 // the track, then the arc
                                 if progress.is_some() {
@@ -203,6 +213,10 @@ pub enum PaneGroupEvent {
     NewTabRequested { pane: PaneId },
     /// The "+" button's dropdown arrow: the app shows its new-tab menu (shells) at `position` (window coordinates).
     NewTabMenu { pane: PaneId, position: Point<Pixels> },
+    /// Right-click on a tab: the app shows a context menu for `item` in `pane` at `position` (window coordinates).
+    TabContextMenu { pane: PaneId, item: ItemId, position: Point<Pixels> },
+    /// Double-click on a tab: the app opens a rename input for `item` in `pane`.
+    TabRenameRequested { pane: PaneId, item: ItemId },
     /// An item whose `can_close` said no was asked to close. The app asks the user, then calls
     /// `close_item(pane, item, true, ..)`.
     CloseRequested { pane: PaneId, item: ItemId },
@@ -256,6 +270,7 @@ struct Tab {
     title: SharedString,
     icon: Option<SharedString>,
     badge: Option<TabBadge>,
+    color: Option<Hsla>,
     /// Width in the bar at the last render (a closing tab folds from it).
     fit_w: f32,
     /// Offset after a reorder, springing back to 0.
@@ -273,6 +288,7 @@ impl Tab {
             title: item.title(cx),
             icon: item.icon(cx),
             badge: None,
+            color: item.color(cx),
             item: Some(item),
             fit_w: 0.0,
             slide: Motion::at(springs::SNAPPY, 0.0),
@@ -627,6 +643,31 @@ impl PaneGroup {
         self.close_pane(pane, false, window, cx);
     }
 
+    /// Closes every live tab in `pane` except `keep`.
+    pub fn close_other_items(&mut self, pane: PaneId, keep: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let to_close: Vec<ItemId> = self
+            .pane(pane)
+            .map(|p| p.tabs.iter().filter(|t| t.live() && t.id != keep).map(|t| t.id).collect())
+            .unwrap_or_default();
+        for item in to_close {
+            self.close_item(pane, item, false, window, cx);
+        }
+    }
+
+    /// Closes every live tab to the right of `anchor` in `pane`.
+    pub fn close_items_right_of(&mut self, pane: PaneId, anchor: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let to_close: Vec<ItemId> = self
+            .pane(pane)
+            .and_then(|p| {
+                let pos = p.tabs.iter().position(|t| t.id == anchor)?;
+                Some(p.tabs[pos + 1..].iter().filter(|t| t.live()).map(|t| t.id).collect())
+            })
+            .unwrap_or_default();
+        for item in to_close {
+            self.close_item(pane, item, false, window, cx);
+        }
+    }
+
     /// Moves the focus to the neighbouring pane in `dir` (by where the panes are on screen).
     /// Moves to the pane in direction `dir`. False when there is none that way (the key can go to the terminal).
     pub fn focus_direction(&mut self, dir: SplitDirection, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -786,7 +827,12 @@ impl PaneGroup {
 
     fn focus_active(&self, window: &mut Window, cx: &mut App) {
         if let Some(item) = self.active_item() {
-            item.focus_handle(cx).focus(window, cx);
+            let handle = item.focus_handle(cx);
+            handle.focus(window, cx);
+            // Also defer focus so a newly mounted tab view receives keyboard focus right after layout.
+            window.defer(cx, move |window, cx| {
+                handle.focus(window, cx);
+            });
         }
     }
 
@@ -1222,6 +1268,7 @@ impl PaneGroup {
                 t.title = item.title(cx);
                 t.icon = item.icon(cx);
                 t.badge = item.badge(cx);
+                t.color = item.color(cx);
             }
         }
         if self.panes[idx].tabs.iter().any(|t| t.badge.is_some_and(|b| b.animating())) {
@@ -1414,7 +1461,14 @@ impl PaneGroup {
                 .text_size(px(LABEL))
                 .text_color(fg)
                 .opacity(if dragging == Some(t.id) { 0.35 } else { op })
-                .when(!selected && !ghost, |d| d.hover(move |s| s.bg(p.hover)))
+                .when_some(t.color, |d, c| {
+                    let bg = Hsla { a: if selected { 0.24 } else { 0.14 }, ..c };
+                    let hover_bg = Hsla { a: 0.24, ..c };
+                    d.bg(bg)
+                        .when(selected, |d| d.border_1().border_color(Hsla { a: 0.65, ..c }))
+                        .when(!selected && !ghost, |d| d.hover(move |s| s.bg(hover_bg)))
+                })
+                .when(t.color.is_none() && !selected && !ghost, |d| d.hover(move |s| s.bg(p.hover)))
                 .when_some(t.badge, |d, b| d.child(b.element(p.accent, p.danger, DONE_GREEN, p.text_secondary)))
                 .when(t.badge.is_none(), |d| {
                     d.when_some(t.icon.clone(), |d, path| {
@@ -1446,11 +1500,23 @@ impl PaneGroup {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.select_tab(id, item, window, cx)),
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            this.select_tab(id, item, window, cx);
+                            if e.click_count == 2 {
+                                cx.emit(PaneGroupEvent::TabRenameRequested { pane: id, item });
+                            }
+                        }),
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, window, cx| this.close_item(id, item, false, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(PaneGroupEvent::TabContextMenu { pane: id, item, position: e.position });
+                        }),
                     );
                 let dragged = DraggedTab {
                     group,
@@ -1486,15 +1552,20 @@ impl PaneGroup {
                 .left(px(plus_x.max(BAR_PAD)))
                 .flex()
                 .items_center()
-                .child(
+                .child({
+                    let new_tab_key = match inal_ui::Settings::get(cx).keybindings.get("new_tab") {
+                        Some(k) if k.trim().is_empty() => None,
+                        Some(k) => Some(k.trim().to_string()),
+                        None => Some("ctrl-shift-t".to_string()),
+                    };
                     icon_button(("tab-new", id.0), IconName::Plus)
                         .size(px(BTN))
                         .tooltip(t!("New tab"))
-                        .keys("ctrl-shift-t")
+                        .maybe_keys(new_tab_key)
                         .on_click(move |_, window, cx| {
                             w1.update(cx, |this, cx| this.request_new_tab(id, window, cx)).ok();
-                        }),
-                )
+                        })
+                })
                 .child(
                     icon_button(("tab-menu", id.0), IconName::ChevronDown)
                         .size(px(BTN - 6.0))

@@ -33,7 +33,8 @@ mod vt_tests;
 
 use std::path::PathBuf;
 
-pub use shells::{ShellProfile, detect_shells, pick_shell};
+pub use osc::{ProgressState, ShellMark};
+pub use shells::{ShellProfile, detect_shells, install_wsl_integration, pick_shell};
 pub use view::TerminalView;
 pub use clip::paste_dir;
 
@@ -54,6 +55,14 @@ pub mod actions {
             SelectAll,
             ScrollToTop,
             ScrollToBottom,
+            /// Jumps to the previous shell prompt (OSC 133).
+            PrevPrompt,
+            /// Jumps to the next shell prompt (OSC 133).
+            NextPrompt,
+            /// Copies the output of the last shell command (OSC 133).
+            CopyLastOutput,
+            /// Exports the terminal scrollback to a log file.
+            ExportOutput,
             /// Starts the shell again.
             Restart,
         ]
@@ -74,6 +83,13 @@ pub const SPARKLE_STEP: std::time::Duration = std::time::Duration::from_millis(1
 pub fn sparkle_now() -> &'static str {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     sparkle((ms / SPARKLE_STEP.as_millis()) as u64)
+}
+
+/// Braille spinner frame for non-Claude agents in the window title.
+pub fn spinner_now() -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    FRAMES[((ms / SPARKLE_STEP.as_millis()) as usize) % FRAMES.len()]
 }
 
 /// The key context the terminal's actions live in.
@@ -103,8 +119,16 @@ pub enum TerminalEvent {
     Notify { title: String, body: String },
     /// The program's status (OSC 7501) changed: see `TerminalView::activity`.
     StatusChanged,
+    /// OSC 9;4 progress bar changed: see `TerminalView::progress`.
+    ProgressChanged,
+    /// A shell command finished (OSC 133;D) with its exit code when reported.
+    CommandFinished(Option<i32>),
     /// The user ctrl-clicked a path in the output.
     OpenPath(PathBuf),
+    /// Right-click in the terminal when `Settings::right_click_menu` is on (window coordinates).
+    ContextMenu(gpui_kit::Point<gpui_kit::Pixels>),
+    /// The user exported scrollback output to a file.
+    Exported(PathBuf),
 }
 
 /// What a terminal's tab shows about the program in it.

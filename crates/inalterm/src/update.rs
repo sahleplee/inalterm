@@ -11,10 +11,9 @@
 
 use std::time::Duration;
 
-use velopack::sources::{FileSource, GithubSource};
+use velopack::sources::FileSource;
 use velopack::{UpdateCheck, UpdateManager, VelopackApp};
 
-const REPO: &str = "https://github.com/gelenmedya/inalterm";
 /// The first check waits until the window is up and the shell has started.
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(12 * 60 * 60);
@@ -48,14 +47,11 @@ pub fn check_in_background() {
         .ok();
 }
 
-/// The Velopack install this copy belongs to. `INALTERM_UPDATE_FEED` names a local folder of packed releases to update
-/// from instead of GitHub (for trying an update before it is released).
+/// The Velopack install this copy belongs to. Disabled by default for standalone/fork builds so an upstream
+/// release never overwrites local customizations; set `INALTERM_UPDATE_FEED` to point at a custom feed.
 fn manager() -> Option<UpdateManager> {
-    let made = match std::env::var_os("INALTERM_UPDATE_FEED") {
-        Some(dir) => UpdateManager::new(FileSource::new(dir), None, None),
-        None => UpdateManager::new(GithubSource::new(REPO, None, false), None, None),
-    };
-    made.ok()
+    let dir = std::env::var_os("INALTERM_UPDATE_FEED")?;
+    UpdateManager::new(FileSource::new(dir), None, None).ok()
 }
 
 /// Whether no other inalterm is running (any copy: they share the mutex). Also takes the mutex for this process.
