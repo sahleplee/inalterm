@@ -101,6 +101,14 @@ impl PaneItem for TerminalItem {
         self.term(cx).read(cx).focus_handle(cx)
     }
 
+    fn can_close(&self, cx: &App) -> bool {
+        !(inal_ui::Settings::get(cx).confirm_close_busy && self.term(cx).read(cx).is_busy())
+    }
+
+    fn color(&self, cx: &App) -> Option<Hsla> {
+        self.term(cx).read(cx).tab_color()
+    }
+
     fn persist_id(&self, cx: &App) -> Option<String> {
         let t = self.term(cx).read(cx);
         Some(terminal_key(t.shell().map(|s| s.id.as_str()).unwrap_or(""), t.cwd().as_deref()))

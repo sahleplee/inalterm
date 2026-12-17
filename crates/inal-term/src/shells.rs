@@ -215,28 +215,164 @@ pub(crate) fn launch_command(profile: &ShellProfile, cwd: Option<&std::path::Pat
         }
     } else if id == "git-bash" {
         env.push(("CHERE_INVOKING".into(), "1".into()));
-        let hook = r#"printf '\033]7;file://localhost%s\033\\' "$PWD""#;
+        let hook = r#"__it_ec=$?; printf '\033]133;D;%d\033\\\033]7;file://localhost%s\033\\\033]133;A\033\\' "$__it_ec" "$PWD""#;
         let joined = match std::env::var("PROMPT_COMMAND") {
             Ok(user) if !user.trim().is_empty() => format!("{hook}; {user}"),
             _ => hook.to_string(),
         };
         env.push(("PROMPT_COMMAND".into(), joined));
-    } else if (id == "wsl" || id.starts_with("wsl:")) && !args.iter().any(|a| a == "--cd")
-        && let Some(dir) = cwd {
-            args.push("--cd".into());
-            args.push(dir.to_string_lossy().into_owned());
-        }
+    } else if (id == "wsl" || id.starts_with("wsl:")) && !args.iter().any(|a| a == "--cd") {
+        let cd_arg = match cwd {
+            Some(dir) => wsl_cd_arg(dir),
+            None => "~".to_string(),
+        };
+        args.push("--cd".into());
+        args.push(cd_arg);
+    }
     (program, args, env)
 }
 
-/// Wraps the prompt so it reports the folder (OSC 9;9) when it is a file-system folder. `[char]27` rather than "`e"
+/// Formats `dir` for `wsl.exe --cd`: UNC `\\wsl.localhost\<distro>\...` paths become their Linux path (`/home/...`)
+/// so `wsl.exe --cd` starts right inside the Linux directory.
+fn wsl_cd_arg(dir: &std::path::Path) -> String {
+    let s = dir.to_string_lossy().replace('\\', "/");
+    for prefix in ["//wsl.localhost/", "//wsl$/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return match rest.find('/') {
+                Some(idx) => rest[idx..].to_string(),
+                None => "/".to_string(),
+            };
+        }
+    }
+    dir.to_string_lossy().into_owned()
+}
+
+/// Installs OSC 7 (working directory), OSC 0 (active command title) and OSC 133 (prompt/command/exit-code) shell
+/// integration into a WSL distribution's `~/.inalterm-shell-integration.sh` and hooks it from `~/.zshrc` and
+/// `~/.bashrc` (idempotent). Feeds the installer via stdin (`sh -s`) so Windows/wsl.exe argument quoting never
+/// touches any `$` or quote.
+#[cfg(windows)]
+pub fn install_wsl_integration(distro: Option<&str>) -> Result<String, String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let b64 = base64(WSL_INTEGRATION_BODY.as_bytes());
+    let script = format!(
+        "set -e\n\
+         printf '%s' '{b64}' | base64 -d > \"$HOME/.inalterm-shell-integration.sh\"\n\
+         LINE='[ -f \"$HOME/.inalterm-shell-integration.sh\" ] && source \"$HOME/.inalterm-shell-integration.sh\" # inalterm'\n\
+         for rc in \"$HOME/.zshrc\" \"$HOME/.bashrc\"; do\n\
+           if [ -f \"$rc\" ]; then\n\
+             if ! grep -q 'inalterm-shell-integration.sh' \"$rc\" 2>/dev/null; then\n\
+               printf '\\n%s\\n' \"$LINE\" >> \"$rc\"\n\
+             fi\n\
+           fi\n\
+         done\n"
+    );
+    let mut cmd = std::process::Command::new("wsl.exe");
+    if let Some(d) = distro.filter(|d| !d.is_empty()) {
+        cmd.args(["-d", d]);
+    }
+    let mut child = cmd
+        .args(["--", "sh", "-s"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("wsl.exe failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("wsl.exe failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("wsl.exe exited with {}", out.status) } else { err });
+    }
+    let label = distro.unwrap_or("WSL");
+    Ok(format!("{label}: ~/.inalterm-shell-integration.sh"))
+}
+
+#[cfg(not(windows))]
+pub fn install_wsl_integration(_distro: Option<&str>) -> Result<String, String> {
+    Err("WSL is only available on Windows".into())
+}
+
+/// Contents written verbatim to `~/.inalterm-shell-integration.sh` inside WSL.
+#[cfg(windows)]
+const WSL_INTEGRATION_BODY: &str = r#"# inalterm shell integration: OSC 0 (active command title) + OSC 7 (CWD) + OSC 133 (prompt, command, exit code)
+if [ -n "${ZSH_VERSION:-}" ]; then
+    __inalterm_precmd() {
+        local ec=$?
+        if [ -n "${__inalterm_cmd_started:-}" ]; then
+            printf '\033]133;D;%d\033\\' "$ec"
+            __inalterm_cmd_started=""
+        fi
+        printf '\033]0;%s\007' "${WSL_DISTRO_NAME:-WSL}"
+        printf '\033]7;file://%s%s\033\\' "${HOST:-localhost}" "$PWD"
+        printf '\033]133;A\033\\'
+    }
+    __inalterm_preexec() {
+        __inalterm_cmd_started=1
+        local cmd="${1%% *}"
+        if [ "$cmd" = "sudo" ]; then
+            local rest="${1#sudo }"
+            cmd="${rest%% *}"
+        fi
+        cmd="${cmd##*/}"
+        [ -n "$cmd" ] && printf '\033]0;%s\007' "$cmd"
+        printf '\033]133;C\033\\'
+    }
+    autoload -Uz add-zsh-hook 2>/dev/null || true
+    if typeset -f add-zsh-hook >/dev/null 2>&1; then
+        add-zsh-hook precmd __inalterm_precmd
+        add-zsh-hook preexec __inalterm_preexec
+    fi
+elif [ -n "${BASH_VERSION:-}" ]; then
+    __inalterm_precmd() {
+        local ec=$?
+        if [ -n "${__inalterm_cmd_started:-}" ]; then
+            printf '\033]133;D;%d\033\\' "$ec"
+            __inalterm_cmd_started=""
+        fi
+        printf '\033]0;%s\007' "${WSL_DISTRO_NAME:-WSL}"
+        printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$PWD"
+        printf '\033]133;A\033\\'
+    }
+    __inalterm_preexec() {
+        [ -n "${__inalterm_in_prompt:-}" ] && return
+        if [ -z "${__inalterm_cmd_started:-}" ]; then
+            __inalterm_cmd_started=1
+            local cmd="${BASH_COMMAND%% *}"
+            if [ "$cmd" = "sudo" ]; then
+                local rest="${BASH_COMMAND#sudo }"
+                cmd="${rest%% *}"
+            fi
+            cmd="${cmd##*/}"
+            [ -n "$cmd" ] && printf '\033]0;%s\007' "$cmd"
+            printf '\033]133;C\033\\'
+        fi
+    }
+    PROMPT_COMMAND='__inalterm_in_prompt=1; __inalterm_precmd; __inalterm_in_prompt=""'"${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+    trap '__inalterm_preexec' DEBUG
+fi
+"#;
+
+/// Wraps the prompt so it reports the folder (OSC 9;9) and OSC 133 prompt/exit marks. `[char]27` rather than "`e"
 /// so Windows PowerShell 5.1 runs it too.
 const PS_HOOK: &str = r#"$global:__inalterm_prompt = $function:prompt
+$global:__inalterm_first = $true
 function global:prompt {
-    $l = $executionContext.SessionState.Path.CurrentLocation
+    $ok = $?
+    $ec = if ($ok) { 0 } elseif ($null -ne $global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } else { 1 }
+    $e = [char]27
     $o = ''
-    if ($l.Provider.Name -eq 'FileSystem') { $o = "$([char]27)]9;9;`"$($l.ProviderPath)`"$([char]27)\" }
-    $o + (& $global:__inalterm_prompt)
+    if (-not $global:__inalterm_first) { $o += "$e]133;D;$ec$e\" }
+    $global:__inalterm_first = $false
+    $l = $executionContext.SessionState.Path.CurrentLocation
+    if ($l.Provider.Name -eq 'FileSystem') { $o += "$e]9;9;`"$($l.ProviderPath)`"$e\" }
+    $o += "$e]133;A$e\"
+    $o + (& $global:__inalterm_prompt) + "$e]133;B$e\"
 }"#;
 
 /// PowerShell's `-EncodedCommand`: base64 of the UTF-16LE text. No quoting to get wrong.

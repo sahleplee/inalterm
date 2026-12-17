@@ -49,15 +49,54 @@ pub fn save_png(other: Other) -> Result<PathBuf, String> {
 }
 
 /// Paths as they are pasted: each quoted when it has a space or a character shells treat specially, spaces between.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn quote_paths(paths: &[impl AsRef<Path>]) -> String {
+    quote_paths_for(paths, false)
+}
+
+/// Paths formatted for pasting into either a Windows shell or a WSL POSIX shell (`/mnt/<drive>/...` and
+/// `\\wsl.localhost\<distro>\...` -> `/...`).
+pub fn quote_paths_for(paths: &[impl AsRef<Path>], wsl: bool) -> String {
     paths
         .iter()
         .map(|p| {
-            let s = p.as_ref().to_string_lossy();
-            if s.contains([' ', '&', '(', ')', '\'', ';', ',', '$', '`', '^', '%', '!']) { format!("\"{s}\"") } else { s.into_owned() }
+            if wsl {
+                let s = to_wsl_path(p.as_ref());
+                if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "/:._-+@%,".contains(c)) {
+                    s
+                } else {
+                    format!("'{}'", s.replace('\'', r"'\''"))
+                }
+            } else {
+                let s = p.as_ref().to_string_lossy();
+                if s.contains([' ', '&', '(', ')', '\'', ';', ',', '$', '`', '^', '%', '!']) {
+                    format!("\"{s}\"")
+                } else {
+                    s.into_owned()
+                }
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Converts a Windows or `\\wsl.localhost\<distro>\...` path to its POSIX path inside WSL.
+pub fn to_wsl_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    for prefix in ["//wsl.localhost/", "//wsl$/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return match rest.find('/') {
+                Some(idx) => rest[idx..].to_string(),
+                None => "/".to_string(),
+            };
+        }
+    }
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        format!("/mnt/{}{}", (b[0] as char).to_ascii_lowercase(), &s[2..])
+    } else {
+        s
+    }
 }
 
 fn encode_png(img: &image::RgbaImage) -> Result<Vec<u8>, String> {

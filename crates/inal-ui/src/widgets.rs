@@ -55,6 +55,12 @@ impl IconButton {
         self
     }
 
+    /// Optional key hint shown in the tooltip (`None` hides the hint).
+    pub fn maybe_keys(mut self, keys: Option<impl Into<SharedString>>) -> Self {
+        self.keys = keys.map(Into::into);
+        self
+    }
+
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
         self

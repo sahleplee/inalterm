@@ -17,15 +17,49 @@ use crate::status;
 const MAX_OSC: usize = 4096;
 const MAX_CSI: usize = 64;
 
+/// Windows Terminal / ConEmu progress bar state (`OSC 9;4;<state>;<progress>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressState {
+    /// `9;4;0` — clear progress.
+    None,
+    /// `9;4;1;<0..=100>` — normal progress.
+    Normal(u8),
+    /// `9;4;2;<0..=100>` — error progress.
+    Error(u8),
+    /// `9;4;3` — indeterminate spinner/pulse.
+    Indeterminate,
+    /// `9;4;4;<0..=100>` — warning / paused progress.
+    Paused(u8),
+}
+
+/// Shell integration semantic prompt marks (`OSC 133;A/B/C/D`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellMark {
+    /// `OSC 133;A` — prompt starts.
+    PromptStart,
+    /// `OSC 133;B` — prompt ends (user command input starts).
+    PromptEnd,
+    /// `OSC 133;C` — command execution / output starts.
+    CommandStart,
+    /// `OSC 133;D[;<exit_code>]` — command finished with optional exit code.
+    CommandEnd(Option<i32>),
+}
+
 /// Something found in the output.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
     Cwd(PathBuf),
+    /// A Unix path reported by OSC 7 / 1337 that does not map to a Windows drive (e.g. `/home/kali/ctf` in WSL).
+    LinuxCwd(String),
     Notify { title: String, body: String },
+    /// OSC 9;4 progress report.
+    Progress(ProgressState),
     Status(status::Report),
     StatusQuery,
-    /// OSC 133;A: a shell prompt starts.
-    Prompt,
+    /// OSC 133;A/B/C/D shell integration mark.
+    Shell(ShellMark),
+    /// CSI 2 J or CSI 3 J (clear screen / scrollback).
+    ClearScreen,
     Win32Input(bool),
     XtVersion,
 }
@@ -62,7 +96,14 @@ impl OscScanner {
     }
 
     /// Scans a chunk and calls `found` with what it finds.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn feed(&mut self, bytes: &[u8], mut found: impl FnMut(Found)) {
+        self.feed_with_offset(bytes, |f, _| found(f));
+    }
+
+    /// Scans a chunk and calls `found(item, end_byte_offset)` where `end_byte_offset` is the index right after
+    /// the sequence's terminator in `bytes`.
+    pub fn feed_with_offset(&mut self, bytes: &[u8], mut found: impl FnMut(Found, usize)) {
         let mut i = 0;
         while i < bytes.len() {
             if self.state == State::Ground {
@@ -97,7 +138,7 @@ impl OscScanner {
                     0x40..=0x7e => {
                         self.state = State::Ground;
                         if !self.overflow {
-                            finish_csi(&self.buf, b, &mut found);
+                            finish_csi(&self.buf, b, &mut |f| found(f, i));
                         }
                     }
                     0x1b => self.state = State::Esc,
@@ -106,7 +147,7 @@ impl OscScanner {
                     _ => {}
                 },
                 State::Osc => match b {
-                    0x07 => self.finish(&mut found),
+                    0x07 => self.finish(&mut |f| found(f, i)),
                     0x1b => self.state = State::OscEsc,
                     // a control character that cannot be in an OSC: it was cut off
                     0x18 | 0x1a => self.state = State::Ground,
@@ -114,7 +155,7 @@ impl OscScanner {
                 },
                 State::OscEsc => {
                     if b == b'\\' {
-                        self.finish(&mut found);
+                        self.finish(&mut |f| found(f, i));
                     } else if b == b']' {
                         // ESC ] again: a new OSC starts
                         self.start(State::Osc);
@@ -150,6 +191,10 @@ impl OscScanner {
         let Ok(text) = std::str::from_utf8(&self.buf) else { return };
         if let Some(path) = parse_cwd_osc(text) {
             found(Found::Cwd(path));
+        } else if let Some(linux) = parse_linux_cwd_osc(text) {
+            found(Found::LinuxCwd(linux));
+        } else if let Some(prog) = parse_progress(text) {
+            found(Found::Progress(prog));
         } else if let Some(rest) = text.strip_prefix("99;") {
             let rest = rest.to_string();
             if let Some(n) = self.kitty_part(&rest) {
@@ -163,8 +208,8 @@ impl OscScanner {
             } else if let Some(r) = status::parse(rest) {
                 found(Found::Status(r));
             }
-        } else if text == "133;A" || text.starts_with("133;A;") {
-            found(Found::Prompt);
+        } else if let Some(mark) = parse_shell_mark(text) {
+            found(Found::Shell(mark));
         }
     }
 }
@@ -221,7 +266,59 @@ fn finish_csi(params: &[u8], fin: u8, found: &mut impl FnMut(Found)) {
             }
         }
         b'q' if params == b">" || params == b">0" => found(Found::XtVersion),
+        b'J' if params == b"2" || params == b"3" => found(Found::ClearScreen),
         _ => {}
+    }
+}
+
+/// OSC 9;4;<state>[;<progress>] (Windows Terminal / ConEmu progress bar).
+pub fn parse_progress(body: &str) -> Option<ProgressState> {
+    let rest = body.strip_prefix("9;4;")?;
+    let mut parts = rest.split(';');
+    let state: u8 = parts.next()?.trim().parse().ok()?;
+    let pct: u8 = parts.next().and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(0).min(100);
+    match state {
+        0 => Some(ProgressState::None),
+        1 => Some(ProgressState::Normal(pct)),
+        2 => Some(ProgressState::Error(pct)),
+        3 => Some(ProgressState::Indeterminate),
+        4 => Some(ProgressState::Paused(pct)),
+        _ => None,
+    }
+}
+
+/// OSC 133;A / B / C / D[;<exit_code>] (FinalTerm / Windows Terminal / iTerm2 shell integration).
+pub fn parse_shell_mark(body: &str) -> Option<ShellMark> {
+    let rest = body.strip_prefix("133;")?;
+    let mut parts = rest.split(';');
+    match parts.next()? {
+        "A" => Some(ShellMark::PromptStart),
+        "B" => Some(ShellMark::PromptEnd),
+        "C" => Some(ShellMark::CommandStart),
+        "D" => {
+            let code = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+            Some(ShellMark::CommandEnd(code))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a raw Unix absolute path from OSC 7 or OSC 1337 when it is not a Windows drive or `/mnt/<drive>` path
+/// (used to track WSL Linux directories like `/home/kali/ctf` as `\\wsl.localhost\<distro>\...`).
+pub fn parse_linux_cwd_osc(body: &str) -> Option<String> {
+    let raw = if let Some(rest) = body.strip_prefix("7;") {
+        let rest = rest.strip_prefix("file://")?;
+        let slash = rest.find('/')?;
+        percent_decode(&rest[slash..])
+    } else if let Some(rest) = body.strip_prefix("1337;CurrentDir=") {
+        rest.trim().to_string()
+    } else {
+        return None;
+    };
+    if raw.starts_with('/') && normalize(&raw).is_none() {
+        Some(raw)
+    } else {
+        None
     }
 }
 
@@ -345,7 +442,7 @@ pub fn normalize(path: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Found, OscScanner, parse_cwd_osc};
+    use super::{Found, OscScanner, ProgressState, ShellMark, parse_cwd_osc, parse_linux_cwd_osc, parse_progress, parse_shell_mark};
     use std::path::PathBuf;
 
     fn found(chunks: &[&[u8]]) -> Vec<Found> {
@@ -380,14 +477,20 @@ mod tests {
             out,
             vec![
                 Found::Notify { title: String::new(), body: "Build done".into() },
+                Found::Progress(ProgressState::Normal(50)),
                 Found::Notify { title: "Agent".into(), body: "Needs you".into() },
             ]
         );
-        let out = found(&[b"\x1b]7501;?\x1b\\\x1b]7501;state=working\x07\x1b]133;A\x07\x1b]7501;state=bogus\x07"]);
-        assert_eq!(out.len(), 3);
+        let out = found(&[b"\x1b]7501;?\x1b\\\x1b]7501;state=working\x07\x1b]133;A\x07\x1b]133;D;2\x07\x1b]7501;state=bogus\x07"]);
+        assert_eq!(out.len(), 4);
         assert_eq!(out[0], Found::StatusQuery);
         assert!(matches!(out[1], Found::Status(_)));
-        assert_eq!(out[2], Found::Prompt);
+        assert_eq!(out[2], Found::Shell(ShellMark::PromptStart));
+        assert_eq!(out[3], Found::Shell(ShellMark::CommandEnd(Some(2))));
+        assert_eq!(parse_progress("9;4;0"), Some(ProgressState::None));
+        assert_eq!(parse_progress("9;4;3"), Some(ProgressState::Indeterminate));
+        assert_eq!(parse_shell_mark("133;C"), Some(ShellMark::CommandStart));
+        assert_eq!(parse_linux_cwd_osc("7;file://kali/home/kali/ctf"), Some("/home/kali/ctf".into()));
     }
 
     #[cfg(windows)]
